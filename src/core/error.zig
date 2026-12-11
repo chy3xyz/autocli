@@ -99,9 +99,9 @@ pub fn castToCliError(err: anyerror) ?CliError {
 test "errorIcon and errorCode cover all variants" {
     const errors = &[_]CliError{
         CliError.BrowserConnect, CliError.AdapterLoad, CliError.CommandExecution, CliError.Config,
-        CliError.AuthRequired, CliError.Timeout, CliError.Argument, CliError.EmptyResult,
-        CliError.Selector, CliError.Pipeline, CliError.Io, CliError.Json, CliError.Yaml, CliError.Http,
-        CliError.OutOfMemory, CliError.ExternalCli,
+        CliError.AuthRequired,   CliError.Timeout,     CliError.Argument,         CliError.EmptyResult,
+        CliError.Selector,       CliError.Pipeline,    CliError.Io,               CliError.Json,
+        CliError.Yaml,           CliError.Http,        CliError.OutOfMemory,      CliError.ExternalCli,
     };
     for (errors) |err| {
         const icon = errorIcon(err);

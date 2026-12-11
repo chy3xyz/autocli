@@ -1,6 +1,6 @@
 # AutoCLI Zig — Technical Design Document
 
-> Complete rewrite of [AutoCLI](https://github.com/nashsu/AutoCLI) (Rust) in Zig 0.17.0.
+> Complete rewrite of [AutoCLI](https://github.com/nashsu/AutoCLI) (Rust) in Zig 0.17.1.
 > Zero external dependencies. Single binary. Comptime adapter embedding.
 
 ---

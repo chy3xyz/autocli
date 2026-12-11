@@ -224,8 +224,14 @@ fn findMatchingBrace(expr: []const u8, start: usize) ?usize {
         switch (expr[i]) {
             '{' => depth += 1,
             '}' => depth -= 1,
-            '\'' => { i += 1; while (i < expr.len and expr[i] != '\'') i += 1; },
-            '"' => { i += 1; while (i < expr.len and expr[i] != '"') i += 1; },
+            '\'' => {
+                i += 1;
+                while (i < expr.len and expr[i] != '\'') i += 1;
+            },
+            '"' => {
+                i += 1;
+                while (i < expr.len and expr[i] != '"') i += 1;
+            },
             else => {},
         }
         i += 1;
@@ -241,8 +247,14 @@ fn findMatchingBracket(expr: []const u8, start: usize) ?usize {
         switch (expr[i]) {
             '[' => depth += 1,
             ']' => depth -= 1,
-            '\'' => { i += 1; while (i < expr.len and expr[i] != '\'') i += 1; },
-            '"' => { i += 1; while (i < expr.len and expr[i] != '"') i += 1; },
+            '\'' => {
+                i += 1;
+                while (i < expr.len and expr[i] != '\'') i += 1;
+            },
+            '"' => {
+                i += 1;
+                while (i < expr.len and expr[i] != '"') i += 1;
+            },
             else => {},
         }
         i += 1;
@@ -335,18 +347,18 @@ fn parseJsValue(allocator: std.mem.Allocator, expr: []const u8, i: *usize) json.
             return .{ .string = owned };
         },
         't', 'f' => {
-            if (i.* + 4 <= expr.len and std.mem.eql(u8, expr[i.*..i.* + 4], "true")) {
+            if (i.* + 4 <= expr.len and std.mem.eql(u8, expr[i.* .. i.* + 4], "true")) {
                 i.* += 4;
                 return .{ .bool = true };
             }
-            if (i.* + 5 <= expr.len and std.mem.eql(u8, expr[i.*..i.* + 5], "false")) {
+            if (i.* + 5 <= expr.len and std.mem.eql(u8, expr[i.* .. i.* + 5], "false")) {
                 i.* += 5;
                 return .{ .bool = false };
             }
             return .null;
         },
         'n' => {
-            if (i.* + 4 <= expr.len and std.mem.eql(u8, expr[i.*..i.* + 4], "null")) {
+            if (i.* + 4 <= expr.len and std.mem.eql(u8, expr[i.* .. i.* + 4], "null")) {
                 i.* += 4;
                 return .null;
             }

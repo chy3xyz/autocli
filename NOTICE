@@ -1,0 +1,36 @@
+AutoCLI — third-party notices
+==============================
+
+This project is distributed under the MIT License (see LICENSE).
+
+Bundled adapter definitions
+----------------------------
+
+Most of the YAML adapters under `adapters/` are derived from OpenCLI
+(https://github.com/jackwener/opencli) by jackwener, which is licensed under
+the Apache License, Version 2.0:
+
+    Copyright the OpenCLI contributors
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+
+The upstream attribution is preserved in the header comment of each derived
+adapter file. Adapters that were written for this project carry no such
+header.
+
+Rust reference implementation
+----------------------------
+
+This project is a rewrite of AutoCLI (https://github.com/nashsu/AutoCLI),
+originally implemented in Rust. The Zig implementation is an independent
+rewrite of the same behaviour and shares no source code with the Rust
+implementation.

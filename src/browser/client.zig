@@ -69,9 +69,9 @@ pub const DaemonClient = struct {
         var response = req.receiveHead(&redirect_buffer) catch return false;
 
         const status = response.head.status;
-        const ok = @intFromEnum(status) >= 200 and @intFromEnum(status) < 300;
+        const ok = @backingInt(status) >= 200 and @backingInt(status) < 300;
         if (!ok) return false;
-        log_state.recordStatus(@intFromEnum(status));
+        log_state.recordStatus(@backingInt(status));
 
         var transfer_buffer: [64]u8 = undefined;
         const reader = response.reader(&transfer_buffer);
@@ -119,11 +119,11 @@ pub const DaemonClient = struct {
         const response = req.receiveHead(&redirect_buffer) catch return false;
 
         const status = response.head.status;
-        const ok = switch (@intFromEnum(status)) {
+        const ok = switch (@backingInt(status)) {
             200...299 => true,
             else => false,
         };
-        if (ok) log_state.recordStatus(@intFromEnum(status));
+        if (ok) log_state.recordStatus(@backingInt(status));
         return ok;
     }
 
@@ -166,10 +166,10 @@ pub const DaemonClient = struct {
         var response = req.receiveHead(&redirect_buffer) catch return error.ReceiveFailed;
 
         const status = response.head.status;
-        if (@intFromEnum(status) < 200 or @intFromEnum(status) >= 300) {
+        if (@backingInt(status) < 200 or @backingInt(status) >= 300) {
             return error.HttpStatus;
         }
-        log_state.recordStatus(@intFromEnum(status));
+        log_state.recordStatus(@backingInt(status));
 
         // Read response body
         var transfer_buffer: [64]u8 = undefined;

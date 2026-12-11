@@ -1,5 +1,5 @@
 #!/bin/sh
-# AutoCLI installer — build from source (requires Zig 0.17.0+)
+# AutoCLI installer — build from source (requires Zig 0.17.1+)
 # Usage: curl -fsSL https://raw.githubusercontent.com/chy3xyz/autocli/main/scripts/install.sh | sh
 #
 # Options:
@@ -35,15 +35,14 @@ if ! command -v zig >/dev/null 2>&1; then
     error "Zig is required. Install from https://ziglang.org/download/
   macOS:   brew install zig
   Linux:   snap install zig --classic
-  Manual:  https://ziglang.org/download/#release-0.17.0"
+  Manual:  https://ziglang.org/download/#release-0.17.1"
 fi
 
 ZIG_VERSION=$(zig version 2>/dev/null || echo "unknown")
 case "$ZIG_VERSION" in
-    0.17.*) ;;
+    0.17.[1-9]|0.17.[1-9][0-9]*|0.1[89].*|0.[2-9][0-9].*|[1-9]*.*) ;;
     *)
-        warn "Zig $ZIG_VERSION detected — 0.17.0 is recommended."
-        warn "Proceeding anyway, but build may fail."
+        error "Zig $ZIG_VERSION detected — 0.17.1 or newer is required."
         ;;
 esac
 

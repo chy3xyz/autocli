@@ -117,16 +117,21 @@ pub fn parseYamlAdapter(allocator: std.mem.Allocator, content: []const u8) !CliC
             if (indent == 0) {
                 // Top-level keys
                 if (std.mem.eql(u8, key, "site")) {
+                    // A repeated key would orphan the previous allocation.
+                    allocator.free(cmd.site);
                     cmd.site = try allocator.dupe(u8, unquote(value));
                 } else if (std.mem.eql(u8, key, "name")) {
+                    allocator.free(cmd.name);
                     cmd.name = try allocator.dupe(u8, unquote(value));
                 } else if (std.mem.eql(u8, key, "description")) {
+                    allocator.free(cmd.description);
                     cmd.description = try allocator.dupe(u8, unquote(value));
                 } else if (std.mem.eql(u8, key, "strategy")) {
                     cmd.strategy = Strategy.fromString(unquote(value));
                 } else if (std.mem.eql(u8, key, "browser")) {
                     cmd.browser = std.mem.eql(u8, unquote(value), "true");
                 } else if (std.mem.eql(u8, key, "domain")) {
+                    if (cmd.domain) |d| allocator.free(d);
                     cmd.domain = try allocator.dupe(u8, unquote(value));
                 } else if (std.mem.eql(u8, key, "args")) {
                     in_args = true;
@@ -187,8 +192,10 @@ pub fn parseYamlAdapter(allocator: std.mem.Allocator, content: []const u8) !CliC
     cmd.args = try args_list.toOwnedSlice(allocator);
     cmd.columns = try columns_list.toOwnedSlice(allocator);
 
-    // Validate required fields
+    // Validate required fields. On failure every allocation made above has to
+    // be released, otherwise a malformed adapter leaks memory.
     if (cmd.site.len == 0 or cmd.name.len == 0) {
+        freePartialCommand(allocator, cmd);
         return CliError.AdapterLoad;
     }
 
@@ -210,195 +217,209 @@ fn parsePipelineStepGroups(allocator: std.mem.Allocator, groups: []const []const
     for (groups) |group| {
         if (group.len == 0) continue;
 
-        // First line should start with "- "
         const first_trimmed = std.mem.trim(u8, group[0], " \r\t");
         if (!std.mem.startsWith(u8, first_trimmed, "- ")) continue;
 
         const content = first_trimmed[2..]; // Remove "- "
 
-        // Try to parse as "key: value"
+        // The object map takes ownership of every key and value inserted into
+        // it, so it is released here unless it is handed over to `steps`.
+        var step_obj = try json.ObjectMap.init(allocator, &[_][]const u8{}, &[_]json.Value{});
+        var step_owned = true;
+        defer {
+            if (step_owned) @import("core").freeJsonValue(allocator, .{ .object = step_obj });
+        }
+
         if (std.mem.indexOf(u8, content, ":")) |colon_pos| {
             const key_raw = std.mem.trim(u8, content[0..colon_pos], " \t");
             const key = try allocator.dupe(u8, key_raw);
-            var value_str = std.mem.trim(u8, content[colon_pos + 1 ..], " \t");
+            var key_owned = true;
+            defer {
+                if (key_owned) allocator.free(key);
+            }
+
+            const value_str = std.mem.trim(u8, content[colon_pos + 1 ..], " \t");
 
             if (value_str.len == 0 and group.len > 1) {
                 // Multi-line object: "- key:" followed by indented sub-properties.
-                // Supports nested YAML lists: "- key:" followed by "- value" lines.
-                var obj = try json.ObjectMap.init(allocator, &[_][]const u8{}, &[_]json.Value{});
-                errdefer obj.deinit(allocator);
-
-                const JsonArray = std.array_list.Managed(json.Value);
-                var list_key: ?[]const u8 = null;
-                var list_items = JsonArray.init(allocator);
-                errdefer {
-                    for (list_items.items) |item| freePrimitiveValue(allocator, item);
-                    list_items.deinit();
-                    if (list_key) |lk| allocator.free(lk);
+                const obj = try parseStepObject(allocator, group[1..]);
+                var obj_owned = true;
+                defer {
+                    if (obj_owned) @import("core").freeJsonValue(allocator, .{ .object = obj });
                 }
 
-                // Parse sub-lines: "sub_key: sub_value" OR "- list_item"
-                for (group[1..]) |sub_line| {
-                    const sub_trimmed = std.mem.trim(u8, sub_line, " \r\t");
-                    if (sub_trimmed.len == 0) continue;
-                    if (std.mem.startsWith(u8, sub_trimmed, "#")) continue;
-
-                    if (std.mem.startsWith(u8, sub_trimmed, "- ")) {
-                        // List item: append value to current list_key's array
-                        const item_raw = sub_trimmed[2..]; // strip "- "
-                        const item_str = unquote(item_raw);
-                        const has_template = std.mem.indexOf(u8, item_str, "${{") != null;
-                        if (has_template) {
-                            const template_str = allocator.dupe(u8, item_str) catch return error.OutOfMemory;
-                            try list_items.append(.{ .string = template_str });
-                        } else {
-                            const val = parseJsonPrimitive(allocator, item_str) catch return error.OutOfMemory;
-                            try list_items.append(val);
-                        }
-                    } else if (std.mem.indexOf(u8, sub_trimmed, ":")) |sub_colon| {
-                        // Flush pending list before starting new key
-                        if (list_key) |lk| {
-                            var arr = list_items;
-                            list_key = null;
-                            list_items = JsonArray.init(allocator);
-                            obj.put(allocator, lk, .{ .array = arr }) catch |put_err| {
-                                for (arr.items) |item| freePrimitiveValue(allocator, item);
-                                arr.deinit();
-                                return put_err;
-                            };
-                        }
-
-                        const sub_key_raw = std.mem.trim(u8, sub_trimmed[0..sub_colon], " \t");
-                        const sub_key = allocator.dupe(u8, sub_key_raw) catch return error.OutOfMemory;
-                        const sub_value = std.mem.trim(u8, sub_trimmed[sub_colon + 1 ..], " \t");
-                        const sub_value_unquoted = unquote(sub_value);
-
-                        if (sub_value_unquoted.len == 0) {
-                            // Empty value: start collecting list items under this key
-                            list_key = sub_key;
-                        } else {
-                            const has_template = std.mem.indexOf(u8, sub_value_unquoted, "${{") != null;
-                            if (has_template) {
-                                const template_str = allocator.dupe(u8, sub_value_unquoted) catch |err| {
-                                    allocator.free(sub_key);
-                                    return err;
-                                };
-                                obj.put(allocator, sub_key, .{ .string = template_str }) catch |put_err| {
-                                    allocator.free(sub_key);
-                                    allocator.free(template_str);
-                                    return put_err;
-                                };
-                            } else {
-                                const val = parseJsonPrimitive(allocator, sub_value_unquoted) catch |err| {
-                                    allocator.free(sub_key);
-                                    return err;
-                                };
-                                obj.put(allocator, sub_key, val) catch |put_err| {
-                                    allocator.free(sub_key);
-                                    freePrimitiveValue(allocator, val);
-                                    return put_err;
-                                };
-                            }
-                        }
-                    }
-                }
-
-                // Flush any remaining list
-                if (list_key) |lk| {
-                    if (list_items.items.len > 0) {
-                        var arr = list_items;
-                        list_key = null;
-                        list_items = JsonArray.init(allocator);
-                        obj.put(allocator, lk, .{ .array = arr }) catch |put_err| {
-                            for (arr.items) |item| freePrimitiveValue(allocator, item);
-                            arr.deinit();
-                            return put_err;
-                        };
-                    } else {
-                        allocator.free(lk);
-                        list_key = null;
-                    }
-                }
-
-                // Wrap in step object: { "fetch": { "url": "..." } }
-                var step_obj = json.ObjectMap.init(allocator, &[_][]const u8{}, &[_]json.Value{}) catch |err| {
-                    obj.deinit(allocator);
-                    allocator.free(key);
-                    return err;
-                };
-                // obj ownership transfers to step_obj — don't free obj on error below; step_obj.deinit handles it
-                step_obj.put(allocator, key, .{ .object = obj }) catch |put_err| {
-                    step_obj.deinit(allocator);
-                    return put_err;
-                };
-                steps.append(allocator, .{ .object = step_obj }) catch |append_err| {
-                    step_obj.deinit(allocator);
-                    return append_err;
-                };
+                try step_obj.put(allocator, key, .{ .object = obj });
+                key_owned = false;
+                obj_owned = false;
             } else if (value_str.len > 0) {
                 // Inline value: "- key: value"
-                value_str = unquote(value_str);
+                const unquoted = unquote(value_str);
 
-                var step_obj = json.ObjectMap.init(allocator, &[_][]const u8{}, &[_]json.Value{}) catch |err| {
-                    allocator.free(key);
-                    return err;
-                };
-                errdefer step_obj.deinit(allocator);
-
-                // Check if value contains template expressions
-                const has_template = std.mem.indexOf(u8, value_str, "${{") != null;
-                if (has_template) {
-                    const template_str = allocator.dupe(u8, value_str) catch |err| {
-                        step_obj.deinit(allocator);
-                        allocator.free(key);
-                        return err;
-                    };
-                    step_obj.put(allocator, key, .{ .string = template_str }) catch |put_err| {
-                        allocator.free(template_str);
-                        step_obj.deinit(allocator);
-                        allocator.free(key);
-                        return put_err;
-                    };
+                if (std.mem.indexOf(u8, unquoted, "${{") != null) {
+                    // Template expression: keep it as a string.
+                    const template_str = try allocator.dupe(u8, unquoted);
+                    var template_owned = true;
+                    defer {
+                        if (template_owned) allocator.free(template_str);
+                    }
+                    try step_obj.put(allocator, key, .{ .string = template_str });
+                    template_owned = false;
                 } else {
-                    const value = parseJsonPrimitive(allocator, value_str) catch |err| {
-                        step_obj.deinit(allocator);
-                        allocator.free(key);
-                        return err;
-                    };
-                    step_obj.put(allocator, key, value) catch |put_err| {
-                        freePrimitiveValue(allocator, value);
-                        step_obj.deinit(allocator);
-                        allocator.free(key);
-                        return put_err;
-                    };
+                    const value = try parseJsonPrimitive(allocator, unquoted);
+                    var value_owned = true;
+                    defer {
+                        if (value_owned) freePrimitiveValue(allocator, value);
+                    }
+                    try step_obj.put(allocator, key, value);
+                    value_owned = false;
                 }
-
-                steps.append(allocator, .{ .object = step_obj }) catch |append_err| {
-                    step_obj.deinit(allocator);
-                    return append_err;
-                };
+                key_owned = false;
+            } else {
+                // "- key:" without a value and without sub-properties.
+                try step_obj.put(allocator, key, .null);
+                key_owned = false;
             }
         } else {
             // Just a step name with no value: "- step_name"
-            const step_name_raw = std.mem.trim(u8, content, " \t");
-            const step_name = allocator.dupe(u8, step_name_raw) catch return error.OutOfMemory;
-            var step_obj = json.ObjectMap.init(allocator, &[_][]const u8{}, &[_]json.Value{}) catch |err| {
-                allocator.free(step_name);
-                return err;
-            };
-            step_obj.put(allocator, step_name, .null) catch |put_err| {
-                allocator.free(step_name);
-                step_obj.deinit(allocator);
-                return put_err;
-            };
-            steps.append(allocator, .{ .object = step_obj }) catch |append_err| {
-                step_obj.deinit(allocator);
-                return append_err;
-            };
+            const step_name = try allocator.dupe(u8, std.mem.trim(u8, content, " \t"));
+            var name_owned = true;
+            defer {
+                if (name_owned) allocator.free(step_name);
+            }
+            try step_obj.put(allocator, step_name, .null);
+            name_owned = false;
         }
+
+        try steps.append(allocator, .{ .object = step_obj });
+        step_owned = false;
     }
 
     return try steps.toOwnedSlice(allocator);
+}
+
+/// Build the object of a multi-line pipeline step from its sub-lines.
+/// A sub-line is either a "key: value" pair or a "- list_item" entry.
+fn parseStepObject(allocator: std.mem.Allocator, sub_lines: []const []const u8) !json.ObjectMap {
+    var obj = try json.ObjectMap.init(allocator, &[_][]const u8{}, &[_]json.Value{});
+    errdefer {
+        @import("core").freeJsonValue(allocator, .{ .object = obj });
+    }
+
+    const JsonArray = std.array_list.Managed(json.Value);
+    // `list_key` is the key of the list that is currently being collected.
+    var list_key: ?[]const u8 = null;
+    var list_items = JsonArray.init(allocator);
+    defer {
+        if (list_key) |lk| allocator.free(lk);
+        for (list_items.items) |item| freePrimitiveValue(allocator, item);
+        list_items.deinit();
+    }
+
+    for (sub_lines) |sub_line| {
+        const sub_trimmed = std.mem.trim(u8, sub_line, " \r\t");
+        if (sub_trimmed.len == 0) continue;
+        if (std.mem.startsWith(u8, sub_trimmed, "#")) continue;
+
+        if (std.mem.startsWith(u8, sub_trimmed, "- ")) {
+            // List item: append a value to the array of the current key.
+            const item_str = unquote(sub_trimmed[2..]);
+            if (std.mem.indexOf(u8, item_str, "${{") != null) {
+                const template_str = try allocator.dupe(u8, item_str);
+                list_items.append(.{ .string = template_str }) catch |err| {
+                    allocator.free(template_str);
+                    return err;
+                };
+            } else {
+                const val = try parseJsonPrimitive(allocator, item_str);
+                list_items.append(val) catch |err| {
+                    freePrimitiveValue(allocator, val);
+                    return err;
+                };
+            }
+        } else if (std.mem.indexOf(u8, sub_trimmed, ":")) |sub_colon| {
+            // A new key starts, so the pending list has to be flushed first.
+            if (list_key != null) try flushPendingList(allocator, &obj, &list_key, &list_items);
+
+            const sub_key_raw = std.mem.trim(u8, sub_trimmed[0..sub_colon], " \t");
+            const sub_key = try allocator.dupe(u8, sub_key_raw);
+            // Released here unless it is handed over to `list_key` or `obj`.
+            var sub_key_owned = true;
+            defer {
+                if (sub_key_owned) allocator.free(sub_key);
+            }
+
+            const sub_value = std.mem.trim(u8, sub_trimmed[sub_colon + 1 ..], " \t");
+            const sub_value_unquoted = unquote(sub_value);
+
+            if (sub_value_unquoted.len == 0) {
+                // Empty value: collect the following list items under this key.
+                list_key = sub_key;
+                sub_key_owned = false;
+            } else if (std.mem.indexOf(u8, sub_value_unquoted, "${{") != null) {
+                const template_str = try allocator.dupe(u8, sub_value_unquoted);
+                try putOwned(allocator, &obj, sub_key, .{ .string = template_str });
+                sub_key_owned = false;
+            } else {
+                const val = try parseJsonPrimitive(allocator, sub_value_unquoted);
+                try putOwned(allocator, &obj, sub_key, val);
+                sub_key_owned = false;
+            }
+        }
+    }
+
+    // Flush the list that is still pending.
+    if (list_key) |lk| {
+        if (list_items.items.len > 0) {
+            try flushPendingList(allocator, &obj, &list_key, &list_items);
+        } else {
+            allocator.free(lk);
+            list_key = null;
+        }
+    }
+
+    return obj;
+}
+
+/// Move the pending list into `obj` under the pending key.
+/// The map takes ownership of both the key and the array.
+fn flushPendingList(
+    allocator: std.mem.Allocator,
+    obj: *json.ObjectMap,
+    list_key: *?[]const u8,
+    list_items: *std.array_list.Managed(json.Value),
+) !void {
+    const key = list_key.*.?;
+    const arr = list_items.*;
+    list_key.* = null;
+    list_items.* = std.array_list.Managed(json.Value).init(allocator);
+
+    try putOwned(allocator, obj, key, .{ .array = arr });
+}
+
+/// Insert `value` under `key`, taking ownership of both.
+///
+/// `ObjectMap.put` silently clobbers an existing entry: the map keeps the
+/// key it already stores and drops the previous value. A duplicate key would
+/// therefore orphan both the duplicate key and the replaced value, so the
+/// replacement is done explicitly here. The last value still wins.
+fn putOwned(
+    allocator: std.mem.Allocator,
+    obj: *json.ObjectMap,
+    key: []const u8,
+    value: json.Value,
+) !void {
+    const gop = obj.getOrPut(allocator, key) catch |err| {
+        allocator.free(key);
+        @import("core").freeJsonValue(allocator, value);
+        return err;
+    };
+
+    if (gop.found_existing) {
+        allocator.free(key);
+        @import("core").freeJsonValue(allocator, gop.value_ptr.*);
+    }
+
+    gop.value_ptr.* = value;
 }
 
 /// Free a json.Value returned by parseJsonPrimitive (only .string case has allocation).
@@ -582,4 +603,126 @@ test "parse with multi-line pipeline steps" {
     const map_val = step2.object.get("map").?;
     try std.testing.expect(map_val == .object);
     try std.testing.expect(map_val.object.count() == 2);
+}
+
+/// Release everything a partially built command owns.
+///
+/// `freeCliCommand` cannot be used here because the string fields start out as
+/// empty literals rather than allocations, and freeing those would be invalid.
+fn freePartialCommand(allocator: std.mem.Allocator, cmd: CliCommand) void {
+    if (cmd.site.len != 0) allocator.free(cmd.site);
+    if (cmd.name.len != 0) allocator.free(cmd.name);
+    if (cmd.description.len != 0) allocator.free(cmd.description);
+    if (cmd.domain) |d| allocator.free(d);
+    for (cmd.columns) |col| allocator.free(col);
+    allocator.free(cmd.columns);
+    for (cmd.args) |arg| {
+        allocator.free(arg.name);
+        if (arg.description) |desc| allocator.free(desc);
+        if (arg.choices) |choices| {
+            for (choices) |c| allocator.free(c);
+            allocator.free(choices);
+        }
+        if (arg.default) |default_val| @import("core").freeJsonValue(allocator, default_val);
+    }
+    allocator.free(cmd.args);
+    if (cmd.pipeline) |pipeline| {
+        for (pipeline) |step| @import("core").freeJsonValue(allocator, step);
+        allocator.free(pipeline);
+    }
+}
+
+test "malformed adapter does not leak memory" {
+    // The adapter is missing the required `site` field, so parsing fails after
+    // the pipeline and columns have already been allocated. Every allocation
+    // must be released, otherwise `std.testing.allocator` reports a leak.
+    const yaml =
+        \\name: leaky
+        \\columns: [a, b]
+        \\pipeline:
+        \\  - fetch: https://example.com
+    ;
+
+    try std.testing.expectError(
+        CliError.AdapterLoad,
+        parseYamlAdapter(std.testing.allocator, yaml),
+    );
+}
+
+test "malformed adapter without a name does not leak memory" {
+    const yaml =
+        \\site: leaky
+        \\columns: [a, b]
+        \\pipeline:
+        \\  - fetch: https://example.com
+    ;
+
+    try std.testing.expectError(
+        CliError.AdapterLoad,
+        parseYamlAdapter(std.testing.allocator, yaml),
+    );
+}
+
+test "step without a value does not leak memory" {
+    // "- fetch:" is a step whose key has neither an inline value nor
+    // sub-properties. The key still has to end up in the step object and must
+    // not be leaked.
+    const yaml =
+        \\site: leaky
+        \\name: leaky
+        \\pipeline:
+        \\  - fetch:
+    ;
+
+    const cmd = try parseYamlAdapter(std.testing.allocator, yaml);
+    defer @import("core").freeCliCommand(std.testing.allocator, cmd);
+
+    try std.testing.expectEqual(@as(usize, 1), cmd.pipeline.?.len);
+    const step = cmd.pipeline.?[0];
+    try std.testing.expect(step == .object);
+    const fetch = step.object.get("fetch").?;
+    try std.testing.expect(fetch == .null);
+}
+
+test "repeated top-level keys do not leak memory" {
+    // A malformed adapter may repeat a key. The previous value has to be
+    // released instead of being orphaned.
+    const yaml =
+        \\site: first
+        \\name: dup
+        \\description: one
+        \\domain: a.example.com
+        \\site: second
+        \\description: two
+        \\domain: b.example.com
+    ;
+
+    const cmd = try parseYamlAdapter(std.testing.allocator, yaml);
+    defer @import("core").freeCliCommand(std.testing.allocator, cmd);
+
+    try std.testing.expectEqualStrings("second", cmd.site);
+    try std.testing.expectEqualStrings("two", cmd.description);
+    try std.testing.expectEqualStrings("b.example.com", cmd.domain.?);
+}
+
+test "duplicate sub-keys do not leak memory" {
+    // `ObjectMap.put` keeps the key it already stores and drops the value it
+    // replaces, so a repeated sub-key orphans both unless they are released.
+    const yaml =
+        \\site: dup
+        \\name: dup
+        \\pipeline:
+        \\  - map:
+        \\      key: first
+        \\      key: second
+    ;
+
+    const cmd = try parseYamlAdapter(std.testing.allocator, yaml);
+    defer @import("core").freeCliCommand(std.testing.allocator, cmd);
+
+    const step = cmd.pipeline.?[0];
+    try std.testing.expect(step == .object);
+    const map = step.object.get("map").?;
+    try std.testing.expect(map == .object);
+    try std.testing.expectEqualStrings("second", map.object.get("key").?.string);
 }

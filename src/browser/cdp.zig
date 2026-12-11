@@ -116,7 +116,7 @@ const WsClient = struct {
             const n = try sreader.interface.readVec(&slices);
             if (n == 0) break;
             total += n;
-            if (total >= 4 and std.mem.eql(u8, resp_buf[total - 4..total], "\r\n\r\n")) break;
+            if (total >= 4 and std.mem.eql(u8, resp_buf[total - 4 .. total], "\r\n\r\n")) break;
         }
         const resp = resp_buf[0..total];
 
@@ -467,7 +467,7 @@ fn discoverCdpWsUrlAt(allocator: std.mem.Allocator, io: std.Io, list_url: []cons
     var redirect_buf: [4096]u8 = undefined;
     var response = try req.receiveHead(&redirect_buf);
 
-    const status = @intFromEnum(response.head.status);
+    const status = @backingInt(response.head.status);
     if (status != 200) {
         return error.CdpNotAvailable;
     }
@@ -649,9 +649,7 @@ pub const CdpPage = struct {
 
     pub fn waitForTimeout_(ptr: *anyopaque, ms: u64) CliError!void {
         const state: *CdpPage = @ptrCast(@alignCast(ptr));
-        const js_code = std.fmt.allocPrint(state.allocator,
-            "new Promise(r => setTimeout(r, {d}))",
-            .{ms}) catch return CliError.OutOfMemory;
+        const js_code = std.fmt.allocPrint(state.allocator, "new Promise(r => setTimeout(r, {d}))", .{ms}) catch return CliError.OutOfMemory;
         defer state.allocator.free(js_code);
         const result = evaluate_(ptr, js_code) catch return CliError.BrowserConnect;
         defer freeJsonValue(state.allocator, result);

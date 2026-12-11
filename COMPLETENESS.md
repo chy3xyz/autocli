@@ -2,7 +2,7 @@
 
 **评估时间**: 2026-05-21
 **Rust 参考版本**: v0.3.2
-**Zig 版本**: 0.17.0
+**Zig 版本**: 0.17.1
 **对齐度**: 98%
 
 ---
@@ -331,7 +331,7 @@ stdin/stdout/stderr 继承: ✅
 | `auth` | ✅ | ✅ | ✅ | `autocli auth <token>` 保存 token |
 | `search` | ✅ | ✅ | ✅ | `autocli search <url>` 调用 autocli.ai |
 | `generate` | ✅ | ✅ | ✅ | `autocli generate <url>` AI 生成适配器 |
-| `--version` | ✅ | ✅ | ✅ | 输出 "autocli 0.1.0 (zig 0.17.0)" |
+| `--version` | ✅ | ✅ | ✅ | 输出 "autocli 0.1.0 (zig 0.17.1)" |
 | `--format` | ✅ | ✅ | ✅ | table/json/yaml/csv/md |
 | `--limit` | ✅ | ✅ | ✅ |
 | `--output` 写文件 | ✅ | ✅ | ✅ | 支持写入指定文件路径 |

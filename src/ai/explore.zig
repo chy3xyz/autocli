@@ -8,9 +8,9 @@ const NetworkRequest = @import("core").NetworkRequest;
 // ── Constants ──────────────────────────────────────────────────────────────
 
 const VOLATILE_PARAMS = &[_][]const u8{
-    "_", "t", "ts", "timestamp", "cb", "callback", "nonce", "rand", "random",
-    "spm_id_from", "vd_source", "from_spmid", "seid", "rt", "mid",
-    "web_location", "platform", "w_rid", "wts", "sign",
+    "_",           "t",         "ts",         "timestamp", "cb", "callback", "nonce",        "rand",     "random",
+    "spm_id_from", "vd_source", "from_spmid", "seid",      "rt", "mid",      "web_location", "platform", "w_rid",
+    "wts",         "sign",
 };
 
 const SEARCH_PARAMS = &[_][]const u8{
@@ -343,7 +343,7 @@ fn urlToPattern(url: []const u8, allocator: std.mem.Allocator) ![]const u8 {
     const path_end = query_start orelse url.len;
 
     var result = std.ArrayList(u8).empty;
-    try result.appendSlice(allocator,clean_host);
+    try result.appendSlice(allocator, clean_host);
 
     const path = if (path_pos + host_start < path_end) url[path_pos + host_start .. path_end] else "";
     var seg_iter = std.mem.splitScalar(u8, path, '/');
@@ -351,13 +351,13 @@ fn urlToPattern(url: []const u8, allocator: std.mem.Allocator) ![]const u8 {
         if (segment.len == 0) continue;
         try result.append(allocator, '/');
         if (isAllDigits(segment)) {
-            try result.appendSlice(allocator,"{id}");
+            try result.appendSlice(allocator, "{id}");
         } else if (segment.len >= 8 and isAllHex(segment)) {
-            try result.appendSlice(allocator,"{hex}");
+            try result.appendSlice(allocator, "{hex}");
         } else if (segment.len == 12 and std.mem.startsWith(u8, segment, "BV") and isAlphanumeric(segment[2..])) {
-            try result.appendSlice(allocator,"{bvid}");
+            try result.appendSlice(allocator, "{bvid}");
         } else {
-            try result.appendSlice(allocator,segment);
+            try result.appendSlice(allocator, segment);
         }
     }
 
@@ -371,8 +371,8 @@ fn urlToPattern(url: []const u8, allocator: std.mem.Allocator) ![]const u8 {
             if (!isVolatileParam(k)) {
                 if (params_added == 0) try result.append(allocator, '?');
                 if (params_added > 0) try result.append(allocator, '&');
-                try result.appendSlice(allocator,k);
-                try result.appendSlice(allocator,"={}");
+                try result.appendSlice(allocator, k);
+                try result.appendSlice(allocator, "={}");
                 params_added += 1;
             }
         }
@@ -940,12 +940,7 @@ fn frameworkDisplayName(allocator: std.mem.Allocator, map: std.StringHashMap(boo
     for (priority) |name| {
         if (map.get(name)) |v| {
             if (v) {
-                const display = if (std.mem.eql(u8, name, "nextjs")) "Next.js"
-                    else if (std.mem.eql(u8, name, "nuxt")) "Nuxt"
-                    else if (std.mem.eql(u8, name, "vue3")) "Vue3"
-                    else if (std.mem.eql(u8, name, "vue2")) "Vue2"
-                    else if (std.mem.eql(u8, name, "react")) "React"
-                    else name;
+                const display = if (std.mem.eql(u8, name, "nextjs")) "Next.js" else if (std.mem.eql(u8, name, "nuxt")) "Nuxt" else if (std.mem.eql(u8, name, "vue3")) "Vue3" else if (std.mem.eql(u8, name, "vue2")) "Vue2" else if (std.mem.eql(u8, name, "react")) "React" else name;
                 return allocator.dupe(u8, display) catch null;
             }
         }
@@ -1216,7 +1211,10 @@ pub fn explore(
     const has_vuex = framework_map.get("vuex") orelse false;
     const stores = if (has_pinia or has_vuex) try discoverStores(p, allocator) else &[_]StoreInfo{};
     defer {
-        for (stores) |s| { var ms = s; ms.deinit(allocator); }
+        for (stores) |s| {
+            var ms = s;
+            ms.deinit(allocator);
+        }
         allocator.free(stores);
     }
     if (stores.len > 0) {

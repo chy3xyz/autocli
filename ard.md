@@ -2,7 +2,7 @@
 
 ## 1. 项目概述
 
-将 Rust 实现的 AutoCLI 重写为 Zig 0.17.0。保持功能等价，利用 Zig 的 comptime 特性优化启动速度和二进制体积。
+将 Rust 实现的 AutoCLI 重写为 Zig 0.17.1。保持功能等价，利用 Zig 的 comptime 特性优化启动速度和二进制体积。
 
 **目标**: 单一可执行文件，零运行时依赖，支持 55+ 站点的 333 个命令。
 
@@ -96,7 +96,7 @@ pub const IPage = struct {
 
 ### 3.2 async/await → 同步 + 线程池
 
-Zig 0.17.0 已移除 async/await。采用同步 I/O + 线程池策略：
+Zig 0.17.1 已移除 async/await。采用同步 I/O + 线程池策略：
 - HTTP 请求: 使用 `std.http.Client`（阻塞式）
 - Browser 操作: 通过 HTTP/WebSocket 与 daemon 通信（同步）
 - 并发 fetch: 使用 `std.Thread` 手动管理并发
@@ -171,7 +171,7 @@ stdout
 | Rust 依赖 | Zig 替代方案 | 说明 |
 |-----------|-------------|------|
 | clap | 手写参数解析 | Zig 标准库 `std.process.args` + 手动解析 |
-| serde_json | std.json | Zig 0.17.0 内置 JSON 解析/序列化 |
+| serde_json | std.json | Zig 0.17.1 内置 JSON 解析/序列化 |
 | serde_yaml | 手写 YAML 解析器 | 仅解析适配器 YAML，功能有限，可手写 |
 | reqwest | std.http.Client | Zig 标准库 HTTP 客户端 |
 | tokio | std.Thread | 同步 I/O + 线程池 |

@@ -1,6 +1,13 @@
 const std = @import("std");
+const builtin = @import("builtin");
+
+/// Minimum Zig version this project is built and tested against.
+/// Keep in sync with `.minimum_zig_version` in build.zig.zon.
+const minimum_zig_version = .{ .major = 0, .minor = 17, .patch = 1 };
 
 pub fn build(b: *std.Build) void {
+    checkZigVersion();
+
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
@@ -129,6 +136,21 @@ pub fn build(b: *std.Build) void {
     });
     const run_output_tests = b.addRunArtifact(output_tests);
     test_step.dependOn(&run_output_tests.step);
+
+    // Output 渲染器测试（独立模块，因为 output/mod.zig 不含测试）
+    const output_render_tests_mod = b.createModule(.{
+        .root_source_file = b.path("src/output/output_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    output_render_tests_mod.addImport("mod", output_mod);
+    output_render_tests_mod.addImport("core", core_mod);
+    const output_render_tests = b.addTest(.{
+        .name = "output_render_tests",
+        .root_module = output_render_tests_mod,
+    });
+    const run_output_render_tests = b.addRunArtifact(output_render_tests);
+    test_step.dependOn(&run_output_render_tests.step);
     const i18n_mod = b.createModule(.{
         .root_source_file = b.path("src/cli/i18n.zig"),
         .target = target,
@@ -162,6 +184,20 @@ pub fn build(b: *std.Build) void {
     const run_security_tests = b.addRunArtifact(security_tests);
     test_step.dependOn(&run_security_tests.step);
 
+    // AI 模块测试
+    const ai_tests_mod = b.createModule(.{
+        .root_source_file = b.path("src/ai/ai_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    ai_tests_mod.addImport("config", ai_mod);
+    const ai_tests = b.addTest(.{
+        .name = "ai_tests",
+        .root_module = ai_tests_mod,
+    });
+    const run_ai_tests = b.addRunArtifact(ai_tests);
+    test_step.dependOn(&run_ai_tests.step);
+
     // Integration tests (pipeline + browser + core)
     const integration_tests_mod = b.createModule(.{
         .root_source_file = b.path("src/tests/integration.zig"),
@@ -179,6 +215,34 @@ pub fn build(b: *std.Build) void {
     const run_integration_tests = b.addRunArtifact(integration_tests);
     test_step.dependOn(&run_integration_tests.step);
 
+    // YAML 解析器模糊测试
+    const yaml_fuzz_mod = b.createModule(.{
+        .root_source_file = b.path("src/tests/yaml_fuzz.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    yaml_fuzz_mod.addImport("core", core_mod);
+    yaml_fuzz_mod.addImport("discovery", discovery_mod);
+    const yaml_fuzz_tests = b.addTest(.{
+        .name = "yaml_fuzz_tests",
+        .root_module = yaml_fuzz_mod,
+    });
+    const run_yaml_fuzz_tests = b.addRunArtifact(yaml_fuzz_tests);
+    test_step.dependOn(&run_yaml_fuzz_tests.step);
+
+    // HTTP compatibility tests (std.http behaviour on the pinned Zig version)
+    const http_compat_mod = b.createModule(.{
+        .root_source_file = b.path("src/tests/http_compat.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    http_compat_mod.addImport("core", core_mod);
+    const http_compat_tests = b.addTest(.{
+        .name = "http_compat_tests",
+        .root_module = http_compat_mod,
+    });
+    const run_http_compat_tests = b.addRunArtifact(http_compat_tests);
+    test_step.dependOn(&run_http_compat_tests.step);
 }
 
 const BuiltinAdapterEntry = struct { path: []const u8 };
@@ -298,4 +362,25 @@ fn readFileAlloc(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]
     var tmp: [4096]u8 = undefined;
     var reader = file.reader(io, &tmp);
     return try reader.interface.allocRemaining(allocator, std.Io.Limit.unlimited);
+}
+
+/// Fail fast when the active toolchain is older than the version this
+/// project targets. `build.zig.zon`'s `.minimum_zig_version` is only checked
+/// when the package is fetched as a dependency, so the local build needs its
+/// own guard.
+fn checkZigVersion() void {
+    const current = builtin.zig_version;
+    const too_old = current.major < minimum_zig_version.major or
+        (current.major == minimum_zig_version.major and current.minor < minimum_zig_version.minor) or
+        (current.major == minimum_zig_version.major and current.minor == minimum_zig_version.minor and current.patch < minimum_zig_version.patch);
+    if (too_old) {
+        std.log.err("AutoCLI requires Zig {d}.{d}.{d} or newer — found {s}.", .{
+            minimum_zig_version.major,
+            minimum_zig_version.minor,
+            minimum_zig_version.patch,
+            builtin.zig_version_string,
+        });
+        std.log.err("Download it from https://ziglang.org/download/", .{});
+        std.process.exit(1);
+    }
 }

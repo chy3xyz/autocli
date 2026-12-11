@@ -31,7 +31,7 @@ fn remainingMs(io: std.Io, deadline_ms: i64) u64 {
 /// 3. Wait for extension to connect
 /// 4. Return DaemonPage implementing IPage
 ///
-/// Note: Zig 0.17.0 uses synchronous I/O. All waiting is done via polling + sleep.
+/// Note: Zig 0.17.1 uses synchronous I/O. All waiting is done via polling + sleep.
 pub const BrowserBridge = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -131,7 +131,7 @@ pub const BrowserBridge = struct {
         const port_start = std.mem.lastIndexOfScalar(u8, host_port, ':') orelse host_port.len;
         const cdp_host = host_port[0..port_start];
         const cdp_port = if (port_start < host_port.len)
-            std.fmt.parseInt(u16, host_port[port_start + 1..], 10) catch 9222
+            std.fmt.parseInt(u16, host_port[port_start + 1 ..], 10) catch 9222
         else
             9222;
 
@@ -287,7 +287,7 @@ pub const BrowserBridge = struct {
                 .stdout = .ignore,
                 .stderr = .ignore,
             }) catch |err| {
-                std.log.warn("failed to spawn Chrome ({s}): {s}", .{@tagName(os), @errorName(err)});
+                std.log.warn("failed to spawn Chrome ({s}): {s}", .{ @tagName(os), @errorName(err) });
             };
         } else if (os == .windows) {
             const argv = [_][]const u8{ "cmd", "/C", "start", "chrome", "about:blank" };
@@ -297,7 +297,7 @@ pub const BrowserBridge = struct {
                 .stdout = .ignore,
                 .stderr = .ignore,
             }) catch |err| {
-                std.log.warn("failed to spawn Chrome ({s}): {s}", .{@tagName(os), @errorName(err)});
+                std.log.warn("failed to spawn Chrome ({s}): {s}", .{ @tagName(os), @errorName(err) });
             };
         } else {
             const argv = [_][]const u8{ "xdg-open", "about:blank" };
@@ -307,7 +307,7 @@ pub const BrowserBridge = struct {
                 .stdout = .ignore,
                 .stderr = .ignore,
             }) catch |err| {
-                std.log.warn("failed to spawn Chrome ({s}): {s}", .{@tagName(os), @errorName(err)});
+                std.log.warn("failed to spawn Chrome ({s}): {s}", .{ @tagName(os), @errorName(err) });
             };
         }
     }

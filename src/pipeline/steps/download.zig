@@ -191,10 +191,13 @@ fn executeYtDlp(
     // Build and execute yt-dlp command
     const argv = &[_][]const u8{
         "yt-dlp",
-        "-f", format,
-        "--merge-output-format", "mp4",
+        "-f",
+        format,
+        "--merge-output-format",
+        "mp4",
         "--embed-thumbnail",
-        "-o", out_path,
+        "-o",
+        out_path,
         "--",
         url,
     };
@@ -476,8 +479,7 @@ test "download metadata with url in params" {
     var params = json.ObjectMap.empty;
     try params.put(gpa, "url", .{ .string = "https://example.com/video.mp4" });
     defer params.deinit(gpa);
-    const result = try DownloadStep.execute(undefined, std.testing.allocator, std.testing.io, null,
-        .{ .object = params }, .null, args);
+    const result = try DownloadStep.execute(undefined, std.testing.allocator, std.testing.io, null, .{ .object = params }, .null, args);
     defer freeJsonValue(gpa, result);
     try std.testing.expectEqualStrings("video.mp4", result.object.get("download_path").?.string);
     try std.testing.expectEqualStrings("media", result.object.get("download_type").?.string);
@@ -494,8 +496,7 @@ test "download metadata with url in data" {
     try data.put(gpa, "title", .{ .string = "Test" });
     try data.put(gpa, "content", .{ .string = "Test article content" });
     defer data.deinit(gpa);
-    const result = try DownloadStep.execute(undefined, std.testing.allocator, std.testing.io, null,
-        .{ .object = params }, .{ .object = data }, args);
+    const result = try DownloadStep.execute(undefined, std.testing.allocator, std.testing.io, null, .{ .object = params }, .{ .object = data }, args);
     defer freeJsonValue(gpa, result);
     try std.testing.expectEqualStrings("Test", result.object.get("title").?.string);
     try std.testing.expectEqualStrings("ok", result.object.get("status").?.string);
@@ -521,7 +522,8 @@ fn freeJsonValue(allocator: std.mem.Allocator, val: json.Value) void {
         .string => |s| allocator.free(s),
         .array => |arr| {
             for (arr.items) |item| freeJsonValue(allocator, item);
-            var mut_arr = arr; mut_arr.deinit();
+            var mut_arr = arr;
+            mut_arr.deinit();
         },
         .object => |obj| {
             var it = obj.iterator();
@@ -529,7 +531,8 @@ fn freeJsonValue(allocator: std.mem.Allocator, val: json.Value) void {
                 allocator.free(entry.key_ptr.*);
                 freeJsonValue(allocator, entry.value_ptr.*);
             }
-            var mut_obj = obj; mut_obj.deinit(allocator);
+            var mut_obj = obj;
+            mut_obj.deinit(allocator);
         },
         else => {},
     }

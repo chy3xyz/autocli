@@ -193,14 +193,24 @@ fn globToRegex(allocator: std.mem.Allocator, pattern: []const u8) ![]const u8 {
     var i: usize = 0;
     for (pattern) |c| {
         switch (c) {
-            '*' => { buf[i] = '.'; buf[i + 1] = '*'; i += 2; },
-            '?' => { buf[i] = '.'; i += 1; },
+            '*' => {
+                buf[i] = '.';
+                buf[i + 1] = '*';
+                i += 2;
+            },
+            '?' => {
+                buf[i] = '.';
+                i += 1;
+            },
             '.', '+', '^', '$', '{', '}', '(', ')', '|', '[', ']' => {
                 buf[i] = '\\';
                 buf[i + 1] = c;
                 i += 2;
             },
-            else => { buf[i] = c; i += 1; },
+            else => {
+                buf[i] = c;
+                i += 1;
+            },
         }
     }
     return buf[0..i];
@@ -291,12 +301,10 @@ pub fn snapshotJs(allocator: std.mem.Allocator, selector: ?[]const u8, include_h
         const esc = try escapeJsString(allocator, s);
         defer allocator.free(esc);
         break :blk try std.fmt.allocPrint(allocator, "document.querySelector('{s}') || document.body", .{esc});
-    } else
-        try allocator.dupe(u8, "document.body");
+    } else try allocator.dupe(u8, "document.body");
     defer allocator.free(root);
 
-    const hidden_check = if (include_hidden) "false" else
-        "getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden'";
+    const hidden_check = if (include_hidden) "false" else "getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden'";
 
     return std.fmt.allocPrint(allocator,
         \\\(() => {{

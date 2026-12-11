@@ -160,7 +160,7 @@ pub fn freeAdapterMetaList(allocator: std.mem.Allocator, list: []const AdapterMe
 
 /// Load a single adapter file and register it. Returns true if registered.
 fn loadAndRegister(allocator: std.mem.Allocator, io: std.Io, registry: *Registry, path: []const u8) !bool {
-    const content = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, @as(std.Io.Limit, @enumFromInt(1024 * 1024))) catch return false;
+    const content = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, @as(std.Io.Limit, @fromBackingInt(@intCast(1024 * 1024)))) catch return false;
     defer allocator.free(content);
 
     const cmd = parseYamlAdapter(allocator, content) catch return false;

@@ -223,8 +223,7 @@ fn freeInterceptedList(allocator: std.mem.Allocator, reqs: []InterceptedRequest)
 }
 
 fn buildPublicProbeJs(allocator: std.mem.Allocator, url: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(allocator,
-        "async () => {{" ++
+    return std.fmt.allocPrint(allocator, "async () => {{" ++
         "  try {{" ++
         "    const resp = await fetch(\"{s}\");" ++
         "    const status = resp.status;" ++
@@ -239,13 +238,11 @@ fn buildPublicProbeJs(allocator: std.mem.Allocator, url: []const u8) ![]const u8
         "    }} catch {{}}" ++
         "    return {{ status, ok: true, hasData, preview: text.slice(0, 200) }};" ++
         "  }} catch (e) {{ return {{ ok: false, error: e.message }}; }}" ++
-        "}}"
-    , .{url}) catch return "";
+        "}}", .{url}) catch return "";
 }
 
 fn buildCookieProbeJs(allocator: std.mem.Allocator, url: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(allocator,
-        "async () => {{" ++
+    return std.fmt.allocPrint(allocator, "async () => {{" ++
         "  try {{" ++
         "    const resp = await fetch(\"{s}\", {{ credentials: 'include' }});" ++
         "    const status = resp.status;" ++
@@ -260,13 +257,11 @@ fn buildCookieProbeJs(allocator: std.mem.Allocator, url: []const u8) ![]const u8
         "    }} catch {{}}" ++
         "    return {{ status, ok: true, hasData, preview: text.slice(0, 200) }};" ++
         "  }} catch (e) {{ return {{ ok: false, error: e.message }}; }}" ++
-        "}}"
-    , .{url}) catch return "";
+        "}}", .{url}) catch return "";
 }
 
 fn buildHeaderProbeJs(allocator: std.mem.Allocator, url: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(allocator,
-        "async () => {{" ++
+    return std.fmt.allocPrint(allocator, "async () => {{" ++
         "  try {{" ++
         "    const cookies = document.cookie.split(';').map(c => c.trim());" ++
         "    const csrf = cookies.find(c => c.startsWith('ct0=') || c.startsWith('csrf_token=') || c.startsWith('_csrf='))?.split('=').slice(1).join('=');" ++
@@ -285,6 +280,5 @@ fn buildHeaderProbeJs(allocator: std.mem.Allocator, url: []const u8) ![]const u8
         "    }} catch {{}}" ++
         "    return {{ status, ok: true, hasData, preview: text.slice(0, 200) }};" ++
         "  }} catch (e) {{ return {{ ok: false, error: e.message }}; }}" ++
-        "}}"
-    , .{url}) catch return "";
+        "}}", .{url}) catch return "";
 }

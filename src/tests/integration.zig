@@ -52,9 +52,15 @@ const MockPage = struct {
     }
 
     fn goto_(_: *anyopaque, _: []const u8, _: ?core.GotoOptions) CliError!void {}
-    fn url_(_: *anyopaque) CliError![]const u8 { return "https://mock"; }
-    fn title_(_: *anyopaque) CliError![]const u8 { return "Mock"; }
-    fn content_(_: *anyopaque) CliError![]const u8 { return "<html></html>"; }
+    fn url_(_: *anyopaque) CliError![]const u8 {
+        return "https://mock";
+    }
+    fn title_(_: *anyopaque) CliError![]const u8 {
+        return "Mock";
+    }
+    fn content_(_: *anyopaque) CliError![]const u8 {
+        return "<html></html>";
+    }
     fn waitForSelector_(_: *anyopaque, _: []const u8, _: ?core.WaitOptions) CliError!void {}
     fn waitForNavigation_(_: *anyopaque, _: ?core.WaitOptions) CliError!void {}
     fn waitForTimeout_(_: *anyopaque, _: u64) CliError!void {}
@@ -273,10 +279,10 @@ const AdapterFailure = struct {
 
 /// Known valid pipeline step names.
 const KNOWN_STEPS = [_][]const u8{
-    "fetch",     "navigate", "click",   "type",    "wait",
-    "press",     "evaluate", "snapshot", "screenshot", "scroll",
-    "tap",       "intercept", "collect", "select",  "map",
-    "filter",    "sort",     "limit",    "download",
+    "fetch",  "navigate",  "click",    "type",       "wait",
+    "press",  "evaluate",  "snapshot", "screenshot", "scroll",
+    "tap",    "intercept", "collect",  "select",     "map",
+    "filter", "sort",      "limit",    "download",
 };
 
 test "validate all adapters under adapters/" {
@@ -356,7 +362,7 @@ fn collectAndValidate(
 
             total.* += 1;
 
-            const content = dir.readFileAlloc(std.testing.io, entry.name, gpa, @as(std.Io.Limit, @enumFromInt(1024 * 1024))) catch |err| {
+            const content = dir.readFileAlloc(std.testing.io, entry.name, gpa, @as(std.Io.Limit, @fromBackingInt(@intCast(1024 * 1024)))) catch |err| {
                 const msg = try std.fmt.allocPrint(gpa, "read error: {s}", .{@errorName(err)});
                 try failures.append(gpa, .{ .path = try gpa.dupe(u8, full_path), .error_msg = msg });
                 continue;

@@ -35,15 +35,20 @@ const ResponseWaiter = struct {
     /// Block until a response arrives or timeout expires.
     /// Returns an owned copy or null on timeout.
     pub fn wait(self: *ResponseWaiter, timeout_ms: u64) ?[]const u8 {
-        const start = std.Io.Timestamp.now(self.io, .real);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+
+        // Wait on the condition variable rather than polling, so an idle
+        // request costs no CPU and wakes as soon as the response lands.
+        const deadline: std.Io.Timeout = .{ .duration = .{
+            .raw = std.Io.Duration.fromMilliseconds(@intCast(timeout_ms)),
+            .clock = .real,
+        } };
         while (!self.done) {
-            self.mutex.unlock(self.io);
-            std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(10), .real) catch {};
-            self.mutex.lockUncancelable(self.io);
-            const elapsed = @divFloor(std.Io.Timestamp.now(self.io, .real).nanoseconds - start.nanoseconds, std.time.ns_per_ms);
-            if (elapsed > timeout_ms) return null;
+            self.condition.waitTimeout(self.io, &self.mutex, deadline) catch |err| switch (err) {
+                error.Timeout => return null,
+                error.Canceled => return null,
+            };
         }
         if (self.response_json) |r| {
             return self.allocator.dupe(u8, r) catch null;
@@ -54,10 +59,10 @@ const ResponseWaiter = struct {
     /// Deliver a response to the waiter. `json_str` is copied.
     pub fn signal(self: *ResponseWaiter, json_str: []const u8) void {
         self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         if (self.response_json) |old| self.allocator.free(old);
         self.response_json = self.allocator.dupe(u8, json_str) catch null;
         self.done = true;
-        self.mutex.unlock(self.io);
         self.condition.signal(self.io);
     }
 };
@@ -115,6 +120,8 @@ pub const Daemon = struct {
     io: std.Io,
     port: u16,
     state: *SharedState,
+    /// Set when a termination signal has been observed.
+    stop_requested: std.atomic.Value(bool) = .init(false),
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, port: u16) !Daemon {
         const state = try allocator.create(SharedState);
@@ -127,16 +134,61 @@ pub const Daemon = struct {
         };
     }
 
+    /// Ask the daemon to stop accepting new connections.
+    ///
+    /// Signal-handler safe: it only stores an atomic flag. The accept loop
+    /// polls the flag between short waits, so no system call happens here.
+    pub fn requestStop(self: *Daemon) void {
+        self.stop_requested.store(true, .release);
+    }
+
+    /// Whether a termination was requested.
+    pub fn isStopping(self: *Daemon) bool {
+        return self.stop_requested.load(.acquire);
+    }
+
+    fn shouldStop(self: *Daemon) bool {
+        return self.stop_requested.load(.acquire);
+    }
+
+    /// Watch for a stop request and close the listening socket so the blocked
+    /// `accept` in `run` returns. Runs on its own thread because the accept
+    /// cannot be interrupted from the signal handler itself.
+    fn stopWatchdog(self: *Daemon, listener: *std.Io.net.Socket) void {
+        while (!self.shouldStop()) {
+            std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(50), .real) catch {};
+        }
+        // Closing the listening socket unblocks the pending accept.
+        listener.close(self.io);
+    }
+
+    fn logStop(self: *Daemon) void {
+        const stdout = std.Io.File.stdout();
+        stdout.writeStreamingAll(self.io, "[daemon] Shutting down\n") catch {};
+    }
+
     pub fn deinit(self: *Daemon) void {
         self.state.deinit();
         self.allocator.destroy(self.state);
     }
 
-    /// Start the TCP server and accept connections forever.
+    /// Start the TCP server and accept connections until shutdown is requested.
     pub fn run(self: *Daemon) !void {
         const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(self.port) };
         var server = try addr.listen(self.io, .{ .reuse_address = true });
-        defer server.deinit(self.io);
+        var listener_owned = true;
+        defer if (listener_owned) server.deinit(self.io);
+
+        // The blocking `accept` below cannot be interrupted portably: the
+        // standard library retries on EINTR and treats a closed descriptor as
+        // a programmer bug. So a watchdog thread watches the stop flag and
+        // closes the listening socket, which makes the pending accept return
+        // `error.ConnectionAborted` and lets this thread exit cleanly.
+        const watchdog = std.Thread.spawn(.{}, stopWatchdog, .{ self, &server.socket }) catch |err| {
+            std.log.warn("[daemon] failed to start shutdown watchdog: {s}", .{@errorName(err)});
+            return;
+        };
+        defer watchdog.detach();
 
         // Log startup
         const stdout = std.Io.File.stdout();
@@ -145,7 +197,25 @@ pub const Daemon = struct {
         stdout.writeStreamingAll(self.io, msg) catch {};
 
         while (true) {
+            if (self.shouldStop()) {
+                self.logStop();
+                return;
+            }
+
             const stream = server.accept(self.io) catch |err| {
+                if (self.shouldStop()) {
+                    // The watchdog closed the listener on purpose.
+                    listener_owned = false;
+                    self.logStop();
+                    return;
+                }
+                if (err == error.SocketNotListening or err == error.ConnectionAborted) {
+                    // The listener was closed underneath us — treat it as a
+                    // termination request rather than a transient failure.
+                    listener_owned = false;
+                    self.logStop();
+                    return;
+                }
                 const stderr = std.Io.File.stderr();
                 var ebuf: [128]u8 = undefined;
                 const estr = std.fmt.bufPrint(&ebuf, "[daemon] accept error: {s}\n", .{@errorName(err)}) catch "[daemon] accept error\n";
@@ -342,7 +412,8 @@ pub const Daemon = struct {
         const uptime_ms = @divFloor(now.nanoseconds - start.nanoseconds, std.time.ns_per_ms);
 
         var buf: [512]u8 = undefined;
-        const body = std.fmt.bufPrint(&buf,
+        const body = std.fmt.bufPrint(
+            &buf,
             "{{\"ok\":true,\"uptime_ms\":{d},\"extension_connected\":{s},\"request_count\":{d},\"command_count\":{d},\"pending_requests\":{d}}}",
             .{
                 uptime_ms,

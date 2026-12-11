@@ -29,7 +29,7 @@ pub fn parseArgs(allocator: std.mem.Allocator, raw_args: [][]const u8) !CliArgs 
         if (std.mem.startsWith(u8, arg, "--")) {
             if (std.mem.indexOfScalar(u8, arg, '=')) |eq| {
                 const key = arg[0..eq];
-                const value = arg[eq + 1..];
+                const value = arg[eq + 1 ..];
                 if (std.mem.eql(u8, key, "--format")) {
                     args.format = value;
                 } else if (std.mem.eql(u8, key, "--limit")) {
@@ -84,7 +84,7 @@ pub fn parseArgs(allocator: std.mem.Allocator, raw_args: [][]const u8) !CliArgs 
             // Extra positional args as key=value
             if (std.mem.indexOfScalar(u8, arg, '=')) |eq| {
                 const key = arg[0..eq];
-                const value = arg[eq + 1..];
+                const value = arg[eq + 1 ..];
                 try args.extra_args.put(key, json.Value{ .string = value });
             }
         }

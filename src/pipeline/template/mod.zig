@@ -118,7 +118,6 @@ const Lexer = struct {
 
         const c = self.input[self.pos];
 
-
         if (c == '+') {
             self.pos += 1;
             return .Plus;
@@ -284,7 +283,7 @@ const Parser = struct {
     lexer: *Lexer,
     current: Token,
 
-    const ParseError = error{OutOfMemory, InvalidCharacter, Overflow};
+    const ParseError = error{ OutOfMemory, InvalidCharacter, Overflow };
 
     fn parse(self: *Parser) ParseError!Expr {
         self.current = try self.lexer.nextToken();
@@ -313,7 +312,7 @@ const Parser = struct {
                     .condition = cond_ptr,
                     .if_true = true_ptr,
                     .if_false = false_ptr,
-                }};
+                } };
             }
         }
         return expr;
@@ -332,7 +331,7 @@ const Parser = struct {
                 .left = left_ptr,
                 .op = .Or,
                 .right = right_ptr,
-            }};
+            } };
         }
         return left;
     }
@@ -350,7 +349,7 @@ const Parser = struct {
                 .left = left_ptr,
                 .op = .And,
                 .right = right_ptr,
-            }};
+            } };
         }
         return left;
     }
@@ -377,7 +376,7 @@ const Parser = struct {
                 .left = left_ptr,
                 .op = op,
                 .right = right_ptr,
-            }};
+            } };
         }
         return left;
     }
@@ -400,7 +399,7 @@ const Parser = struct {
                 .left = left_ptr,
                 .op = op,
                 .right = right_ptr,
-            }};
+            } };
         }
         return left;
     }
@@ -424,7 +423,7 @@ const Parser = struct {
                 .left = left_ptr,
                 .op = op,
                 .right = right_ptr,
-            }};
+            } };
         }
         return left;
     }
@@ -454,7 +453,7 @@ const Parser = struct {
                     expr = Expr{ .DotAccess = .{
                         .base = base_ptr,
                         .field = field,
-                    }};
+                    } };
                     continue;
                 }
             }
@@ -470,7 +469,7 @@ const Parser = struct {
                     expr = Expr{ .BracketAccess = .{
                         .base = base_ptr,
                         .index = index_ptr,
-                    }};
+                    } };
                     continue;
                 }
             }
@@ -481,7 +480,7 @@ const Parser = struct {
                     const arg_ptr = try self.lexer.allocator.create(Expr);
                     arg_ptr.* = try self.parseOr();
                     try args.append(self.lexer.allocator, arg_ptr);
-                        if (self.current == .Comma) {
+                    if (self.current == .Comma) {
                         try self.advance();
                     }
                     if (self.current == .Eof) break;
@@ -533,7 +532,7 @@ const Parser = struct {
                     .namespace = try ns_list.toOwnedSlice(self.lexer.allocator),
                     .name = func_name,
                     .args = try args.toOwnedSlice(self.lexer.allocator),
-                }};
+                } };
             }
             if (self.current == .Pipe) {
                 try self.advance();
@@ -556,7 +555,7 @@ const Parser = struct {
                     .expr = expr_ptr,
                     .filter = filter_name,
                     .args = try filter_args.toOwnedSlice(self.lexer.allocator),
-                }};
+                } };
                 continue;
             }
             break;
@@ -670,7 +669,8 @@ fn freeJsonValue(allocator: std.mem.Allocator, val: json.Value) void {
         .number_string => |s| allocator.free(s),
         .array => |arr| {
             for (arr.items) |item| freeJsonValue(allocator, item);
-            var mut_arr = arr; mut_arr.deinit();
+            var mut_arr = arr;
+            mut_arr.deinit();
         },
         .object => |obj| {
             var it = obj.iterator();
@@ -678,7 +678,8 @@ fn freeJsonValue(allocator: std.mem.Allocator, val: json.Value) void {
                 allocator.free(entry.key_ptr.*);
                 freeJsonValue(allocator, entry.value_ptr.*);
             }
-            var mut_obj = obj; mut_obj.deinit(allocator);
+            var mut_obj = obj;
+            mut_obj.deinit(allocator);
         },
         else => {},
     }
@@ -861,7 +862,7 @@ fn isTruthy(val: json.Value) bool {
 }
 
 fn valueEquals(a: json.Value, b: json.Value) bool {
-    if (@intFromEnum(a) != @intFromEnum(b)) return false;
+    if (@backingInt(a) != @backingInt(b)) return false;
     return switch (a) {
         .null => true,
         .bool => |v| v == b.bool,
@@ -1150,8 +1151,14 @@ fn applyFilter(name: []const u8, input: json.Value, args: []const json.Value, al
                 defer result.deinit(allocator);
                 var in_tag = false;
                 for (s) |c| {
-                    if (c == '<') { in_tag = true; continue; }
-                    if (c == '>') { in_tag = false; continue; }
+                    if (c == '<') {
+                        in_tag = true;
+                        continue;
+                    }
+                    if (c == '>') {
+                        in_tag = false;
+                        continue;
+                    }
                     if (!in_tag) try result.append(allocator, c);
                 }
                 break :blk .{ .string = try result.toOwnedSlice(allocator) };
@@ -1319,7 +1326,10 @@ fn applyFilter(name: []const u8, input: json.Value, args: []const json.Value, al
                     defer allocator.free(key);
                     var found = false;
                     for (seen.items) |k| {
-                        if (std.mem.eql(u8, k, key)) { found = true; break; }
+                        if (std.mem.eql(u8, k, key)) {
+                            found = true;
+                            break;
+                        }
                     }
                     if (!found) {
                         try seen.append(try allocator.dupe(u8, key));
@@ -1608,8 +1618,6 @@ pub fn renderTemplateStr(template: []const u8, ctx: TemplateContext, allocator: 
 
     return .{ .string = try result.toOwnedSlice(allocator) };
 }
-
-
 
 test {
     _ = @import("tests.zig");

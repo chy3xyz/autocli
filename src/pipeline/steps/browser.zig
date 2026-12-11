@@ -125,7 +125,10 @@ fn escapeJsStringDouble(allocator: std.mem.Allocator, s: []const u8) ![]const u8
                 };
                 i += 1;
             },
-            else => { buf[i] = c; i += 1; },
+            else => {
+                buf[i] = c;
+                i += 1;
+            },
         }
     }
     return buf;
@@ -569,7 +572,8 @@ pub const EvaluateStep = struct {
         const data_json = try aw.toOwnedSlice();
         defer allocator.free(data_json);
 
-        const wrapped_js = try std.fmt.allocPrint(allocator,
+        const wrapped_js = try std.fmt.allocPrint(
+            allocator,
             "(function() {{ const args = {s}; const data = {s}; return ({s}); }})()",
             .{ args_json, data_json, js },
         );

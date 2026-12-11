@@ -96,7 +96,13 @@ fn appendQueryParams(
 // ---------------------------------------------------------------------------
 
 const HttpMethod = enum {
-    GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS,
+    GET,
+    POST,
+    PUT,
+    PATCH,
+    DELETE,
+    HEAD,
+    OPTIONS,
 
     pub fn fromString(s: []const u8) ?HttpMethod {
         inline for (.{ "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS" }) |m| {
@@ -208,7 +214,10 @@ pub const FetchStep = struct {
             .string => .GET,
             .object => |obj| blk: {
                 const m = obj.get("method") orelse break :blk .GET;
-                const ms = switch (m) { .string => |s| s, else => break :blk .GET };
+                const ms = switch (m) {
+                    .string => |s| s,
+                    else => break :blk .GET,
+                };
                 break :blk HttpMethod.fromString(ms) orelse .GET;
             },
             else => .GET,
@@ -286,7 +295,10 @@ fn fetchPerItem(
             var body_template: ?[]const u8 = null;
             if (params == .object) {
                 if (params.object.get("body")) |b| {
-                    body_template = switch (b) { .string => |s| s, else => null };
+                    body_template = switch (b) {
+                        .string => |s| s,
+                        else => null,
+                    };
                 }
             }
 
@@ -340,7 +352,10 @@ fn fetchPerItem(
         var body_template: ?[]const u8 = null;
         if (params == .object) {
             if (params.object.get("body")) |b| {
-                body_template = switch (b) { .string => |s| s, else => null };
+                body_template = switch (b) {
+                    .string => |s| s,
+                    else => null,
+                };
             }
         }
 
@@ -559,7 +574,7 @@ fn doFetchWithClient(
             continue;
         };
 
-        const status = @intFromEnum(response.head.status);
+        const status = @backingInt(response.head.status);
         if (http_util.isRetryableStatus(status)) {
             req.deinit();
             if (attempt >= retry_cfg.max_retries) return CliError.Http;
@@ -576,7 +591,7 @@ fn doFetchWithClient(
         // 4. Read body and parse JSON
         var transfer_buffer: [64]u8 = undefined;
         const reader = response.reader(&transfer_buffer);
-        const body_text = reader.allocRemaining(allocator, @as(std.Io.Limit, @enumFromInt(1024 * 1024))) catch {
+        const body_text = reader.allocRemaining(allocator, @as(std.Io.Limit, @fromBackingInt(@intCast(1024 * 1024)))) catch {
             req.deinit();
             return CliError.Http;
         };

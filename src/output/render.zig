@@ -23,6 +23,8 @@ pub fn render(allocator: std.mem.Allocator, data: json.Value, opts: RenderOption
     // Only show footer for human-readable formats
     if (opts.format == .table or opts.format == .markdown) {
         if (buildFooter(allocator, opts)) |footer| {
+            // `footer` is copied into the new buffer, so release it here.
+            defer allocator.free(footer);
             const with_footer = if (output.len > 0 and output[output.len - 1] == '\n')
                 try std.fmt.allocPrint(allocator, "{s}{s}", .{ output, footer })
             else

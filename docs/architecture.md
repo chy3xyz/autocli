@@ -1,6 +1,6 @@
 # AutoCLI Architecture
 
-> Zig 0.17.0 rewrite of [AutoCLI](https://github.com/nashsu/AutoCLI). Zero external dependencies, single binary, comptime adapter embedding.
+> Zig 0.17.1 rewrite of [AutoCLI](https://github.com/nashsu/AutoCLI). Zero external dependencies, single binary, comptime adapter embedding.
 
 ## Overview
 

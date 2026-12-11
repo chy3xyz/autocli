@@ -45,4 +45,4 @@ pub const STEALTH_JS: []const u8 =
     \\    });
     \\  }
     \\})()
-    ;
+;

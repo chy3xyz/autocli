@@ -1,0 +1,20 @@
+.{
+    .name = .autocli,
+    .version = "0.1.0",
+    .fingerprint = 0x33e22d298e14feba,
+    // Requires Zig 0.17.1 — the release that fixed the std.http.Client
+    // POST-without-body assertion and the std.http.Server request-body
+    // state machine.
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "adapters",
+        "README.md",
+        "README.zh.md",
+        "LICENSE",
+        "NOTICE",
+    },
+}

@@ -1,6 +1,6 @@
 # AutoCLI (Zig Rewrite)
 
-> A Zig 0.17.0 rewrite of [AutoCLI](https://github.com/nashsu/AutoCLI) — a blazing-fast CLI tool that scrapes data from 55+ websites in a single command.
+> A Zig 0.17.1 rewrite of [AutoCLI](https://github.com/nashsu/AutoCLI) — a blazing-fast CLI tool that scrapes data from 55+ websites in a single command.
 
 **[中文文档](README.zh.md)**
 
@@ -19,7 +19,7 @@ This repository contains a **complete rewrite in Zig**, replacing the original R
 
 ### Prerequisites
 
-- Zig 0.17.0 (`zig version` must report `0.17.x`)
+- Zig 0.17.1 or newer (`zig version` must report `0.17.1`+)
 
 ### Build
 
@@ -197,4 +197,6 @@ AUTOCLI_VERBOSE=1 ./zig-out/bin/autocli hackernews front
 
 ## License
 
-MIT — Based on [OpenCLI](https://github.com/jackwener/opencli) by jackwener (Apache-2.0).
+MIT — see [LICENSE](LICENSE). Most bundled adapters are derived from
+[OpenCLI](https://github.com/jackwener/opencli) by jackwener (Apache-2.0); see
+[NOTICE](NOTICE) for third-party attributions.

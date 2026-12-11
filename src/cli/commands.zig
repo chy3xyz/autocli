@@ -85,7 +85,10 @@ fn runList(io: std.Io, args: CliArgs, gpa: std.mem.Allocator, ctx: BuiltinContex
         // Avoid duplicates from user overrides
         var dup = false;
         for (gop.value_ptr.items) |existing| {
-            if (std.mem.eql(u8, existing, m.name)) { dup = true; break; }
+            if (std.mem.eql(u8, existing, m.name)) {
+                dup = true;
+                break;
+            }
         }
         if (!dup) {
             try gop.value_ptr.append(gpa, m.name);
@@ -101,7 +104,10 @@ fn runList(io: std.Io, args: CliArgs, gpa: std.mem.Allocator, ctx: BuiltinContex
         }
         var dup = false;
         for (gop.value_ptr.items) |existing| {
-            if (std.mem.eql(u8, existing, m.name)) { dup = true; break; }
+            if (std.mem.eql(u8, existing, m.name)) {
+                dup = true;
+                break;
+            }
         }
         if (!dup) {
             try gop.value_ptr.append(gpa, m.name);
@@ -288,7 +294,7 @@ fn getDaemonPort(environ_map: *const std.process.Environ.Map) u16 {
 fn isBinaryInstalled(io: std.Io, gpa: std.mem.Allocator, name: []const u8) !bool {
     const builtin = @import("builtin");
     const cmd = if (builtin.os.tag == .windows) "where" else "which";
-    const argv = &[_][]const u8{cmd, name};
+    const argv = &[_][]const u8{ cmd, name };
     var child = std.process.spawn(io, .{
         .argv = argv,
         .stdin = .ignore,
@@ -384,8 +390,8 @@ fn checkDaemonRunning(io: std.Io, gpa: std.mem.Allocator, port: u16) !bool {
     var redirect_buf: [4096]u8 = undefined;
     const response = req.receiveHead(&redirect_buf) catch return false;
     const status = response.head.status;
-    const ok = @intFromEnum(status) >= 200 and @intFromEnum(status) < 300;
-    if (ok) log_state.recordStatus(@intFromEnum(status));
+    const ok = @backingInt(status) >= 200 and @backingInt(status) < 300;
+    if (ok) log_state.recordStatus(@backingInt(status));
     return ok;
 }
 
@@ -413,8 +419,8 @@ fn checkExtensionConnected(io: std.Io, gpa: std.mem.Allocator, port: u16) !bool 
     var redirect_buf: [4096]u8 = undefined;
     var response = req.receiveHead(&redirect_buf) catch return false;
     const status = response.head.status;
-    if (@intFromEnum(status) < 200 or @intFromEnum(status) >= 300) return false;
-    log_state.recordStatus(@intFromEnum(status));
+    if (@backingInt(status) < 200 or @backingInt(status) >= 300) return false;
+    log_state.recordStatus(@backingInt(status));
 
     var transfer_buf: [64]u8 = undefined;
     const reader = response.reader(&transfer_buf);
@@ -629,7 +635,6 @@ fn runAuth(io: std.Io, args: CliArgs, gpa: std.mem.Allocator, environ_map: *cons
             ));
         }
     }
-
 }
 
 fn runSearch(io: std.Io, args: CliArgs, gpa: std.mem.Allocator, environ_map: *const std.process.Environ.Map) !void {

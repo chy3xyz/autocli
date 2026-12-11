@@ -2,13 +2,13 @@
 
 ## Project Overview
 
-- **Goal**: Rewrite [AutoCLI](https://github.com/nashsu/AutoCLI) (Rust) in Zig 0.17.0
+- **Goal**: Rewrite [AutoCLI](https://github.com/nashsu/AutoCLI) (Rust) in Zig 0.17.1
 - **Current state**: Greenfield - no Zig code yet, reference implementation in `_def/AutoCLI/`
 
 ## Critical Rules
 
 1. **Write `ard.md` BEFORE any code** — Architecture document must exist before implementation begins
-2. **Zig version**: Use Zig 0.17.0 exactly (check with `zig version`)
+2. **Zig version**: Use Zig 0.17.1 exactly (check with `zig version`)
 
 ## Reference Source
 
@@ -70,7 +70,7 @@ When implementing in Zig, find equivalents for:
 ## Commands
 
 ```bash
-# Check Zig version (must be 0.17.0)
+# Check Zig version (must be 0.17.1)
 zig version
 
 # Build (when build.zig exists)

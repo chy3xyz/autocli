@@ -159,9 +159,9 @@ test "template array index" {
     const args = std.StringHashMap(json.Value).init(gpa);
 
     var arr = std.array_list.Managed(json.Value).init(gpa);
-    try arr.append( .{ .integer = 10 });
-    try arr.append( .{ .integer = 20 });
-    try arr.append( .{ .integer = 30 });
+    try arr.append(.{ .integer = 10 });
+    try arr.append(.{ .integer = 20 });
+    try arr.append(.{ .integer = 30 });
     var obj = json.ObjectMap.empty;
     try obj.put(gpa, "items", .{ .array = arr });
     const data = json.Value{ .object = obj };
@@ -203,8 +203,8 @@ test "template builtin len array" {
     const args = std.StringHashMap(json.Value).init(gpa);
 
     var arr = std.array_list.Managed(json.Value).init(gpa);
-    try arr.append( .{ .integer = 1 });
-    try arr.append( .{ .integer = 2 });
+    try arr.append(.{ .integer = 1 });
+    try arr.append(.{ .integer = 2 });
     var obj = json.ObjectMap.empty;
     try obj.put(gpa, "items", .{ .array = arr });
     const data = json.Value{ .object = obj };
@@ -244,7 +244,8 @@ fn freeJsonValue(allocator: std.mem.Allocator, val: json.Value) void {
         .string => |s| allocator.free(s),
         .array => |arr| {
             for (arr.items) |item| freeJsonValue(allocator, item);
-            var mut_arr = arr; mut_arr.deinit();
+            var mut_arr = arr;
+            mut_arr.deinit();
         },
         .object => |obj| {
             var it = obj.iterator();
@@ -252,7 +253,8 @@ fn freeJsonValue(allocator: std.mem.Allocator, val: json.Value) void {
                 allocator.free(entry.key_ptr.*);
                 freeJsonValue(allocator, entry.value_ptr.*);
             }
-            var mut_obj = obj; mut_obj.deinit(allocator);
+            var mut_obj = obj;
+            mut_obj.deinit(allocator);
         },
         else => {},
     }

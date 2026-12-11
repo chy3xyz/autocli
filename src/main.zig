@@ -36,6 +36,11 @@ const SandboxPage = @import("browser").SandboxPage;
 
 var shutdown_requested = false;
 
+/// The running daemon, published so the signal handler can ask it to stop.
+/// Signal handlers may only touch atomics and async-signal-safe calls, so
+/// this is a raw pointer to the daemon living on `main`'s stack.
+var active_daemon: ?*Daemon = null;
+
 fn setupSignalHandlers() void {
     if (builtin.os.tag == .windows) {
         const win = struct {
@@ -48,6 +53,7 @@ fn setupSignalHandlers() void {
                 // CTRL_C_EVENT, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT
                 if (ctrl_type == 0 or ctrl_type == 1 or ctrl_type == 2) {
                     @atomicStore(bool, &shutdown_requested, true, .release);
+                    if (active_daemon) |daemon| daemon.requestStop();
                     return 1;
                 }
                 return 0;
@@ -57,30 +63,37 @@ fn setupSignalHandlers() void {
         return;
     }
 
-    const SIGTERM: std.posix.SIG = @enumFromInt(15);
-    const SIGINT: std.posix.SIG = @enumFromInt(2);
-    var sa_term: std.posix.Sigaction = .{
-        .handler = .{ .handler = struct {
-            fn f(sig: std.posix.SIG) callconv(.c) void {
-                _ = sig;
-                @atomicStore(bool, &shutdown_requested, true, .release);
-            }
-        }.f },
-        .flags = 0,
-        .mask = 0,
-    };
+    const SIGTERM: std.posix.SIG = @fromBackingInt(@intCast(15));
+    const SIGINT: std.posix.SIG = @fromBackingInt(@intCast(2));
+    var sa_term = makeSigaction();
     std.posix.sigaction(SIGTERM, &sa_term, null);
-    var sa_int: std.posix.Sigaction = .{
+    var sa_int = makeSigaction();
+    std.posix.sigaction(SIGINT, &sa_int, null);
+}
+
+/// Build a `Sigaction` with an empty signal mask.
+///
+/// `Sigaction.mask` is `sigset_t`, whose shape differs per platform: it is a
+/// scalar `u32` on Darwin, an array of `c_ulong` on Linux, and an opaque
+/// struct on the BSDs. Deriving the value from the field type keeps a single
+/// source of truth that compiles everywhere.
+fn makeSigaction() std.posix.Sigaction {
+    const Mask = @TypeOf(@as(std.posix.Sigaction, undefined).mask);
+    const empty_mask: Mask = switch (@typeInfo(Mask)) {
+        .array => @splat(0),
+        else => 0,
+    };
+    return .{
         .handler = .{ .handler = struct {
             fn f(sig: std.posix.SIG) callconv(.c) void {
                 _ = sig;
                 @atomicStore(bool, &shutdown_requested, true, .release);
+                if (active_daemon) |daemon| daemon.requestStop();
             }
         }.f },
         .flags = 0,
-        .mask = 0,
+        .mask = empty_mask,
     };
-    std.posix.sigaction(SIGINT, &sa_int, null);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -108,6 +121,8 @@ pub fn main(init: std.process.Init) !void {
             const port = getDaemonPort(environ_map);
             var daemon = try Daemon.init(gpa, io, port);
             defer daemon.deinit();
+            active_daemon = &daemon;
+            defer active_daemon = null;
             try daemon.run();
             return;
         }
@@ -283,7 +298,7 @@ fn executeSiteCommand(io: std.Io, gpa: std.mem.Allocator, args: CliArgs, environ
         }
     }
 
-    if (verbose) logVerbose(io, "strategy={s} needs_browser={}", .{@tagName(cmd.strategy), cmd.needsBrowser()});
+    if (verbose) logVerbose(io, "strategy={s} needs_browser={}", .{ @tagName(cmd.strategy), cmd.needsBrowser() });
 
     // Build args hashmap from CLI args and defaults
     var pipeline_args = std.StringHashMap(json.Value).init(gpa);
@@ -441,12 +456,14 @@ fn executeSiteCommand(io: std.Io, gpa: std.mem.Allocator, args: CliArgs, environ
 /// Try to load a file, returning null if not found or on error
 fn tryLoadFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8) ?[]u8 {
     const dir = std.Io.Dir.cwd();
-    return dir.readFileAlloc(io, path, gpa, @as(std.Io.Limit, @enumFromInt(1024 * 1024))) catch null;
+    return dir.readFileAlloc(io, path, gpa, @as(std.Io.Limit, @fromBackingInt(@intCast(1024 * 1024)))) catch null;
 }
 
 fn printVersion(io: std.Io) !void {
     const stdout = std.Io.File.stdout();
-    try stdout.writeStreamingAll(io, "autocli 0.1.0 (zig 0.17.0)\n");
+    // Report the compiler version actually used for this build instead of a
+    // hardcoded string, so the banner never drifts from the toolchain.
+    try stdout.writeStreamingAll(io, "autocli 0.1.0 (zig " ++ builtin.zig_version_string ++ ")\n");
 }
 
 fn printUsage(io: std.Io, environ_map: *const std.process.Environ.Map) !void {
@@ -548,7 +565,8 @@ fn printError(io: std.Io, gpa: std.mem.Allocator, err: anyerror, message: []cons
     const icon = if (cli_err) |ce| errorIcon(ce) else "❌";
     const code = if (cli_err) |ce| errorCode(ce) else "UNKNOWN";
 
-    const formatted = try std.fmt.allocPrint(gpa,
+    const formatted = try std.fmt.allocPrint(
+        gpa,
         "{s}{s}{s} [{s}{s}{s}] {s}{s}{s}: {s}\n",
         .{ ANSI_BOLD, icon, ANSI_RESET, ANSI_BOLD, code, ANSI_RESET, ANSI_RED, message, ANSI_RESET, err_name },
     );

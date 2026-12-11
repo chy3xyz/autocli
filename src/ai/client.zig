@@ -74,7 +74,7 @@ pub fn search(
             attempt += 1;
             continue;
         };
-        const status = @intFromEnum(response.head.status);
+        const status = @backingInt(response.head.status);
 
         if (status == 403) {
             req.deinit();
@@ -188,7 +188,7 @@ pub fn generateAdapter(
             attempt += 1;
             continue;
         };
-        const status = @intFromEnum(response.head.status);
+        const status = @backingInt(response.head.status);
 
         if (status == 403) {
             req.deinit();

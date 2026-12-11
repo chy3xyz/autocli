@@ -37,7 +37,7 @@ pub const CliCommand = struct {
         // Check if pipeline contains browser steps
         if (self.pipeline) |pipeline| {
             const browser_steps = [_][]const u8{
-                "navigate", "click", "type", "wait", "press",
+                "navigate", "click",    "type",       "wait",      "press",
                 "evaluate", "snapshot", "screenshot", "intercept", "tap",
             };
 
@@ -97,7 +97,8 @@ pub fn freeJsonValue(allocator: std.mem.Allocator, val: json.Value) void {
         .number_string => |ns| allocator.free(ns),
         .array => |arr| {
             for (arr.items) |item| freeJsonValue(allocator, item);
-            var mut = arr; mut.deinit();
+            var mut = arr;
+            mut.deinit();
         },
         .object => |obj| {
             var it = obj.iterator();
@@ -105,7 +106,8 @@ pub fn freeJsonValue(allocator: std.mem.Allocator, val: json.Value) void {
                 allocator.free(entry.key_ptr.*);
                 freeJsonValue(allocator, entry.value_ptr.*);
             }
-            var mut = obj; mut.deinit(allocator);
+            var mut = obj;
+            mut.deinit(allocator);
         },
         else => {},
     }
