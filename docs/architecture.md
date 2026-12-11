@@ -4,7 +4,7 @@
 
 ## Overview
 
-AutoCLI is a CLI tool that fetches structured data from 55+ websites using declarative YAML adapters. The Zig rewrite replaces the original Rust implementation while maintaining functional parity.
+AutoCLI is a CLI tool that fetches structured data from 56 websites using declarative YAML adapters. The Zig rewrite replaces the original Rust implementation while maintaining functional parity.
 
 ```
 User Input
@@ -30,76 +30,81 @@ stdout (or --output file)
 
 ```
 src/
-├── main.zig              (492 lines)  CLI entry, arg parsing, signal handling
+├── main.zig              (693)      CLI entry, arg parsing, signal handling
 ├── core/
-│   ├── mod.zig                        Re-exports
-│   ├── command.zig         (129)      CliCommand struct, pipeline type
-│   ├── strategy.zig         (27)      Strategy enum (public/cookie/header/intercept/ui)
-│   ├── error.zig            (65)      CliError error set, error icons/codes
-│   ├── ipage.zig           (187)      IPage vtable interface + options structs
-│   ├── argdef.zig           (31)      ArgDef, ArgType enums
-│   ├── registry.zig        (246)      CliCommand registry, CLI metadata generation
-│   ├── security.zig        (153)      Path traversal protection, safe URL checks
-│   └── http.zig             (95)      HTTP client helpers, logging, timeouts
+│   ├── mod.zig             (44)      Re-exports plus test aggregation
+│   ├── command.zig        (139)      CliCommand struct, pipeline type
+│   ├── strategy.zig        (47)      Strategy enum (public/cookie/header/intercept/ui)
+│   ├── error.zig          (112)      CliError error set, error icons/codes
+│   ├── ipage.zig          (157)      IPage vtable interface + options structs
+│   ├── argdef.zig          (51)      ArgDef, ArgType enums
+│   ├── registry.zig       (254)      CliCommand registry, CLI metadata generation
+│   ├── security.zig       (408)      Path traversal protection, URL and SSRF checks
+│   ├── env.zig             (66)      Environment lookups, timeout parsing
+│   └── http.zig           (149)      HTTP client helpers, logging, timeouts
 ├── pipeline/
-│   ├── mod.zig                         Re-exports
-│   ├── executor.zig        (299)      Pipeline execution engine, metrics
-│   ├── context.zig          (14)      PipelineContext struct
-│   ├── registry.zig         (79)      StepHandler vtable, StepRegistry
+│   ├── mod.zig             (30)      Re-exports plus test aggregation
+│   ├── executor.zig       (315)      Pipeline execution engine, metrics
+│   ├── context.zig         (59)      PipelineContext struct
+│   ├── registry.zig        (66)      StepHandler vtable, StepRegistry
 │   ├── steps/
-│   │   ├── fetch.zig       (712)      HTTP GET/POST, header/cookie auth
-│   │   ├── browser.zig    (1095)      navigate/click/type/wait/evaluate/intercept
-│   │   ├── transform.zig   (524)      select/map/filter/sort/limit
-│   │   └── download.zig    (536)      File/media download
+│   │   ├── fetch.zig      (768)      HTTP GET/POST, header/cookie auth
+│   │   ├── browser.zig   (1099)      navigate/click/type/wait/evaluate/intercept/...
+│   │   ├── transform.zig  (524)      select/map/filter/sort/limit
+│   │   └── download.zig   (539)      File/media download
 │   └── template/
-│       ├── mod.zig        (1618)      ${{ expr | filter }} engine, Pratt parser
-│       └── tests.zig       (259)      Template unit tests
+│       ├── mod.zig       (1699)      ${{ expr | filter }} engine, Pratt parser
+│       └── tests.zig      (370)      Template unit tests
 ├── browser/
-│   ├── mod.zig                         Re-exports
-│   ├── daemon.zig          (481)      HTTP daemon + WebSocket bridge
-│   ├── page.zig            (603)      DaemonPage — IPage via daemon
-│   ├── client.zig          (210)      DaemonClient — HTTP client to daemon
-│   ├── cdp.zig             (886)      Direct CDP WebSocket client
-│   ├── bridge.zig          (293)      BrowserBridge — auto-select daemon/CDP
-│   ├── sandbox.zig         (370)      SandboxPage — mock browser for testing
-│   ├── dom.zig             (449)      DOM traversal helpers
-│   ├── stealth.zig          (57)      Anti-detection patches
-│   └── types.zig            (50)      DaemonCommand, DaemonResult types
+│   ├── mod.zig             (29)      Re-exports plus test aggregation
+│   ├── daemon.zig         (561)      HTTP daemon + WebSocket bridge
+│   ├── page.zig           (604)      DaemonPage — IPage via daemon
+│   ├── client.zig         (210)      DaemonClient — HTTP client to daemon
+│   ├── cdp.zig            (908)      Direct CDP WebSocket client
+│   ├── bridge.zig         (314)      BrowserBridge — auto-select daemon/CDP
+│   ├── sandbox.zig        (383)      SandboxPage — mock browser for testing
+│   ├── dom.zig            (457)      DOM traversal helpers
+│   ├── stealth.zig         (48)      Anti-detection patches
+│   └── types.zig           (46)      DaemonCommand, DaemonResult types
 ├── output/
-│   ├── mod.zig                         Re-exports
-│   ├── format.zig           (73)      OutputFormat enum
-│   ├── render.zig           (52)      render() dispatcher
-│   ├── table.zig           (178)      ASCII table renderer
-│   ├── json.zig             (41)      JSON pretty-print
-│   ├── yaml.zig             (80)      YAML-like output
-│   ├── csv.zig              (55)      CSV renderer
-│   └── markdown.zig        (107)      Markdown table renderer
+│   ├── mod.zig              (3)      Re-exports
+│   ├── format.zig          (39)      OutputFormat enum
+│   ├── render.zig          (69)      render() dispatcher
+│   ├── table.zig          (128)      ASCII table renderer
+│   ├── json.zig            (10)      JSON pretty-print
+│   ├── yaml.zig            (97)      YAML-like output
+│   ├── csv.zig            (110)      CSV renderer
+│   ├── markdown.zig       (129)      Markdown table renderer
+│   └── output_tests.zig   (203)      Renderer unit tests
 ├── discovery/
-│   ├── mod.zig                         Re-exports
-│   ├── yaml.zig            (455)      YAML → CliCommand parser
-│   ├── builtin.zig         (229)      Comptime adapter listing
-│   ├── builtin_adapters.zig            Generated: comptime-embedded adapters
-│   └── user.zig            (170)      ~/.autocli/adapters/ loader
+│   ├── mod.zig             (16)      Re-exports plus test aggregation
+│   ├── yaml.zig          (1332)      YAML → CliCommand parser
+│   ├── builtin.zig         (78)      Comptime adapter listing and lookup
+│   ├── builtin_adapters.zig (352)    Generated: comptime-embedded adapters
+│   └── user.zig           (170)      ~/.autocli/adapters/ loader
 ├── external/
 │   └── mod.zig             (299)      External CLI passthrough
 ├── ai/
-│   ├── mod.zig             (287)      AI explore/synthesize/generate
-│   ├── explore.zig        (1341)      Website API exploration
-│   ├── generate.zig        (229)      Adapter generation
-│   ├── cascade.zig         (161)      Auth strategy detection
-│   ├── client.zig          (296)      AI API client
-│   └── config.zig           (58)      AI configuration
+│   ├── mod.zig            (288)      AI explore/synthesize/generate
+│   ├── explore.zig       (1342)      Website API exploration
+│   ├── generate.zig       (134)      Adapter generation
+│   ├── cascade.zig        (284)      Auth strategy detection
+│   ├── client.zig         (296)      AI API client
+│   ├── config.zig         (203)      AI configuration
+│   └── ai_tests.zig       (146)      AI unit tests
 ├── cli/
-│   ├── mod.zig                          Re-exports
-│   ├── args.zig            (207)      CLI argument parser
-│   ├── commands.zig        (807)      Built-in commands (list/doctor/help/auth/search/generate/read)
-│   ├── external.zig        (200)      External CLI detection and passthrough
-│   └── i18n.zig             (30)      Internationalization stub
+│   ├── mod.zig              (6)      Re-exports
+│   ├── args.zig           (108)      CLI argument parser
+│   ├── commands.zig       (943)      Built-in commands (list/doctor/help/auth/search/generate/read)
+│   ├── external.zig        (39)      External CLI detection and passthrough
+│   └── i18n.zig            (63)      zh/en/ja message selection
 └── tests/
-    └── integration.zig     (262)      Integration tests
+    ├── integration.zig    (428)      Integration tests
+    ├── yaml_fuzz.zig      (161)      YAML parser fuzz tests
+    └── http_compat.zig    (172)      HTTP compatibility tests
 ```
 
-**Total: ~15,400 lines of Zig** (excluding adapters and tests)
+**Total: 18,797 lines of Zig** across 61 files, tests and the generated adapter table included.
 
 ## Key Design Decisions
 
@@ -116,7 +121,7 @@ pub const IPage = struct {
         goto: *const fn (*anyopaque, []const u8, ?GotoOptions) Error!void,
         evaluate: *const fn (*anyopaque, []const u8) Error!Value,
         click: *const fn (*anyopaque, []const u8) Error!void,
-        // ... 19 methods total
+        // ... 21 methods total
         close: *const fn (*anyopaque) Error!void,
     };
 };
@@ -136,7 +141,9 @@ Zig 0.17 removed async/await. All I/O is blocking:
 
 ### Comptime Adapter Embedding
 
-`build.zig` scans `adapters/` at compile time and generates `src/discovery/builtin_adapters.zig` as a string literal array. Zero runtime file I/O for built-in adapters. User adapters in `~/.autocli/adapters/` override builtins at runtime.
+`build.zig` scans `adapters/` at compile time and generates `src/discovery/builtin_adapters.zig` as a string literal array.
+
+At run time an adapter is resolved in this order: user adapter in `~/.autocli/adapters/` (nested, then flat), then `adapters/{site}/{command}.yaml` relative to the working directory, then the embedded copy. Because the embedded copy is always present, a built-in command needs no file I/O and works from any directory.
 
 ### Memory Management
 
@@ -166,7 +173,7 @@ pub const CliError = error{
 $ autocli hackernews top --format json
 
 1. main.zig: parse args → site="hackernews", command="top"
-2. discovery: find adapter → adapters/hackernews/top.yaml
+2. discovery: find adapter → user override, then adapters/hackernews/top.yaml, then the embedded copy
 3. yaml.zig: parse YAML → CliCommand{ strategy=.public, pipeline=[fetch, select, map] }
 4. executor: create StepRegistry, register fetch/transform steps (no browser)
 5. Step 0 (fetch): GET https://hacker-news.firebaseio.com/v0/topstories → JSON
@@ -180,7 +187,6 @@ $ autocli hackernews top --format json
 | Path | Purpose |
 |------|---------|
 | `~/.autocli/adapters/` | User custom adapters (override builtins) |
-| `~/.autocli/plugins/` | User plugins |
 | `~/.autocli/config.json` | Auth tokens |
 | `~/.autocli/external-clis.yaml` | External CLI registrations |
 

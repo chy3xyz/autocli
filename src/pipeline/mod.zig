@@ -24,4 +24,7 @@ pub const registerDownloadSteps = @import("steps/download.zig").registerDownload
 // Include tests from sub-modules that are not directly imported above
 test {
     _ = @import("steps/download.zig");
+    _ = @import("steps/fetch.zig");
+    _ = @import("steps/transform.zig");
+    _ = @import("steps/browser.zig");
 }

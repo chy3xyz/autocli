@@ -14,3 +14,16 @@ pub const discoverCdpWsUrl = @import("cdp.zig").discoverCdpWsUrl;
 pub const dom = @import("dom.zig");
 pub const stealth = @import("stealth.zig");
 pub const SandboxPage = @import("sandbox.zig").SandboxPage;
+
+// Pull the unit tests of every browser file into `zig build test`.
+test {
+    _ = @import("dom.zig");
+    _ = @import("sandbox.zig");
+    _ = @import("cdp.zig");
+    _ = @import("page.zig");
+    _ = @import("client.zig");
+    _ = @import("daemon.zig");
+    _ = @import("bridge.zig");
+    _ = @import("stealth.zig");
+    _ = @import("types.zig");
+}

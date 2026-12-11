@@ -127,7 +127,10 @@ fn copyCliCommand(allocator: std.mem.Allocator, cmd: CliCommand) !CliCommand {
         .columns = try copyColumns(allocator, cmd.columns),
         .pipeline = try copyPipeline(allocator, cmd.pipeline),
         .timeout_seconds = cmd.timeout_seconds,
-        .navigate_before = cmd.navigate_before,
+        .navigate_before = switch (cmd.navigate_before) {
+            .bool => |b| .{ .bool = b },
+            .url => |u| .{ .url = try allocator.dupe(u8, u) },
+        },
     };
 }
 

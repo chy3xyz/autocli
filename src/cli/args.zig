@@ -13,12 +13,27 @@ pub const CliArgs = struct {
     step: bool = false,
     sandbox: bool = false,
     extra_args: std.StringHashMap(json.Value),
+    /// Bare positional arguments in command-line order. They are bound to the
+    /// adapter's positional args when the command executes.
+    positionals: std.ArrayList([]const u8),
 };
+
+/// Store a named argument, owning a copy of the key.
+///
+/// The map keeps the first key it saw, so a repeated key has to release the
+/// freshly allocated one instead of leaking it.
+fn putExtra(args: *CliArgs, allocator: std.mem.Allocator, key: []const u8, value: json.Value) !void {
+    const owned = try allocator.dupe(u8, key);
+    const gop = try args.extra_args.getOrPut(owned);
+    if (gop.found_existing) allocator.free(owned);
+    gop.value_ptr.* = value;
+}
 
 /// Parse raw arguments into structured CliArgs
 pub fn parseArgs(allocator: std.mem.Allocator, raw_args: [][]const u8) !CliArgs {
     var args = CliArgs{
         .extra_args = std.StringHashMap(json.Value).init(allocator),
+        .positionals = std.ArrayList([]const u8).empty,
     };
 
     var i: usize = 0;
@@ -37,9 +52,9 @@ pub fn parseArgs(allocator: std.mem.Allocator, raw_args: [][]const u8) !CliArgs 
                 } else if (std.mem.eql(u8, key, "--output")) {
                     args.output = value;
                 } else if (std.mem.eql(u8, key, "--shell")) {
-                    try args.extra_args.put("shell", json.Value{ .string = value });
+                    try putExtra(&args, allocator, "shell", json.Value{ .string = value });
                 } else {
-                    try args.extra_args.put(key[2..], json.Value{ .string = value });
+                    try putExtra(&args, allocator, key[2..], json.Value{ .string = value });
                 }
                 continue;
             }
@@ -63,7 +78,7 @@ pub fn parseArgs(allocator: std.mem.Allocator, raw_args: [][]const u8) !CliArgs 
             }
         } else if (std.mem.eql(u8, arg, "--shell")) {
             if (i + 1 < raw_args.len) {
-                try args.extra_args.put("shell", json.Value{ .string = raw_args[i + 1] });
+                try putExtra(&args, allocator, "shell", json.Value{ .string = raw_args[i + 1] });
                 i += 1;
             }
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
@@ -80,13 +95,12 @@ pub fn parseArgs(allocator: std.mem.Allocator, raw_args: [][]const u8) !CliArgs 
             args.site = arg;
         } else if (args.command == null) {
             args.command = arg;
+        } else if (std.mem.indexOfScalar(u8, arg, '=')) |eq| {
+            // Named argument: `key=value`
+            try putExtra(&args, allocator, arg[0..eq], json.Value{ .string = arg[eq + 1 ..] });
         } else {
-            // Extra positional args as key=value
-            if (std.mem.indexOfScalar(u8, arg, '=')) |eq| {
-                const key = arg[0..eq];
-                const value = arg[eq + 1 ..];
-                try args.extra_args.put(key, json.Value{ .string = value });
-            }
+            // Bare positional argument, bound to the adapter's positional args
+            try args.positionals.append(allocator, arg);
         }
     }
 

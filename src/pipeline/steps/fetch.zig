@@ -25,6 +25,7 @@ fn urlEncode(allocator: std.mem.Allocator, s: []const u8) ![]const u8 {
     }
     if (count == 0) return try allocator.dupe(u8, s);
 
+    const hex = "0123456789ABCDEF";
     const buf = try allocator.alloc(u8, s.len + count);
     var i: usize = 0;
     for (s) |c| {
@@ -33,8 +34,8 @@ fn urlEncode(allocator: std.mem.Allocator, s: []const u8) ![]const u8 {
             i += 1;
         } else {
             buf[i] = '%';
-            buf[i + 1] = std.fmt.digits2(c)[0];
-            buf[i + 2] = std.fmt.digits2(c)[1];
+            buf[i + 1] = hex[c >> 4];
+            buf[i + 2] = hex[c & 0x0F];
             i += 3;
         }
     }
@@ -696,7 +697,8 @@ test "appendQueryParams adds ? separator" {
     };
 
     var obj = json.ObjectMap.empty;
-    try obj.put(gpa, "q", .{ .string = "hello world" });
+    // `put` stores the key slice as given, so the test owns a copy it can free.
+    try obj.put(gpa, try gpa.dupe(u8, "q"), .{ .string = "hello world" });
     defer {
         var it = obj.iterator();
         while (it.next()) |entry| gpa.free(entry.key_ptr.*);
@@ -720,8 +722,8 @@ test "appendQueryParams adds & separator" {
     };
 
     var obj = json.ObjectMap.empty;
-    try obj.put(gpa, "a", .{ .string = "1" });
-    try obj.put(gpa, "b", .{ .string = "2" });
+    try obj.put(gpa, try gpa.dupe(u8, "a"), .{ .string = "1" });
+    try obj.put(gpa, try gpa.dupe(u8, "b"), .{ .string = "2" });
     defer {
         var it = obj.iterator();
         while (it.next()) |entry| gpa.free(entry.key_ptr.*);
@@ -745,8 +747,8 @@ test "appendQueryParams skips null values" {
     };
 
     var obj = json.ObjectMap.empty;
-    try obj.put(gpa, "a", .{ .string = "1" });
-    try obj.put(gpa, "b", .null);
+    try obj.put(gpa, try gpa.dupe(u8, "a"), .{ .string = "1" });
+    try obj.put(gpa, try gpa.dupe(u8, "b"), .null);
     defer {
         var it = obj.iterator();
         while (it.next()) |entry| gpa.free(entry.key_ptr.*);

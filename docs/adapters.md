@@ -4,47 +4,84 @@ Adapters are YAML files that define how to scrape a website. They are the core o
 
 ## File Locations
 
-| Location | Priority | Description |
-|----------|----------|-------------|
-| `adapters/` (repo root) | Built-in | Embedded at compile time via `build.zig` |
-| `~/.autocli/adapters/` | User | Loaded at runtime, overrides builtins |
+An adapter is looked up in this order; the first hit wins:
 
-**Naming conventions:**
-- Nested: `adapters/{site}/{command}.yaml` → `autocli {site} {command}`
-- Flat: `adapters/{site}_{command}.yaml` → `autocli {site} {command}`
+| Order | Location | Description |
+|-------|----------|-------------|
+| 1 | `~/.autocli/adapters/{site}/{command}.yaml` | User adapter, nested layout |
+| 2 | `~/.autocli/adapters/{site}_{command}.yaml` | User adapter, flat layout |
+| 3 | `adapters/{site}/{command}.yaml` | Repository checkout, relative to the working directory |
+| 4 | compiled into the binary | Every built-in adapter is embedded by `build.zig` |
+
+Step 4 is why a built-in command runs from any working directory: the adapter
+text is in the binary even when the repository is not on disk. The flat layout
+applies to user adapters only; built-ins are always `{site}/{command}.yaml`.
 
 ## Schema
 
 ```yaml
 # Required
 site: string          # Site name (subcommand group)
-command: string       # Command name (subcommand)
+name: string          # Command name (subcommand); `command:` is accepted as an alias
 strategy: string      # Auth strategy: public | cookie | header | intercept | ui
 
 # Optional
 description: string   # Human-readable description
 domain: string        # Base domain for browser pre-navigation
-columns: string[]     # Output column names
+columns: string[]     # Output column names, inline `[a, b]` or a block list
 browser: boolean      # Force browser mode (auto-detected from pipeline)
-navigate_before:      # Pre-navigation behavior
-  url: string         #   URL to navigate to before pipeline
-  # or
-  bool: boolean       #   true = navigate to domain, false = skip
+timeout_seconds: int  # Pipeline timeout for this command; an env var overrides it
+navigate_before: bool | string
+                      # Pre-navigation before the pipeline runs:
+                      #   true  (default) → https://<domain>
+                      #   false           → no pre-navigation
+                      #   <url>           → that exact URL
+                      # Skipped when the pipeline already starts with a navigate step
 
-# Arguments
+# Arguments — list form
 args:                 # User-provided parameters
   - name: string      #   Argument name
     description: string
     required: boolean
-    type: string      #   string | number | boolean
+    positional: boolean   # Bound from bare command-line arguments, in order
+    type: string      #   str | string | int | number | bool | boolean
     default: any      #   Default value
     choices: string[] #   Allowed values
+
+# Arguments — map form (equivalent)
+args:
+  limit:
+    type: int
+    default: 20
 
 # Pipeline (required)
 pipeline:             # Ordered list of steps
   - step_name: params
   - step_name: { param1: value1, param2: value2 }
 ```
+
+## Arguments
+
+Argument properties are enforced when the command runs:
+
+| Property | Effect |
+|----------|--------|
+| `type` | The CLI value is converted to that type. `int`, `number` and `bool` reject values that do not parse. Unknown type names fall back to `str`. |
+| `required` | A missing argument with no `default` fails before the pipeline starts. |
+| `positional` | Bare command-line arguments bind to positional args in declaration order. |
+| `default` | Fills the argument when it is not provided, converted with the declared `type`. |
+| `choices` | The provided value must match one of the listed values. |
+| `description` | Shown in help output. |
+
+Values reach an argument from these sources, later ones winning:
+
+1. bare positional arguments, bound to `positional: true` args in order
+2. `default:`
+3. `key=value` or `--key=value` on the command line
+4. `-l/--limit`, which always sets `limit`
+
+Inside templates the value keeps its declared type, so `${{ args.limit }}`
+with `type: int` renders as a number rather than a string.
 
 ## Auth Strategies
 
@@ -94,7 +131,7 @@ strategy: ui
 
 ```yaml
 site: hackernews
-command: top
+name: top
 description: Hacker News top stories
 strategy: public
 domain: news.ycombinator.com
@@ -130,7 +167,7 @@ pipeline:
 
 ```yaml
 site: bilibili
-command: favorites
+name: favorites
 description: Bilibili user favorites
 strategy: cookie
 domain: www.bilibili.com
@@ -143,6 +180,7 @@ args:
   - name: uid
     description: User ID
     required: true
+    positional: true
     type: string
 pipeline:
   - navigate: "https://space.bilibili.com/${{ args.uid }}/favlist"
@@ -151,7 +189,7 @@ pipeline:
   - evaluate: |
       [...document.querySelectorAll('.fav-list .item')].map(el => ({
         title: el.querySelector('.title')?.textContent?.trim() || '',
-        bvid: el.querySelector('a')?.href?.match(/BV\\w+/)?.[0] || '',
+        bvid: el.querySelector('a')?.href?.match(/BV\w+/)?.[0] || '',
         author: el.querySelector('.author')?.textContent?.trim() || '',
       }))
   - select: data
@@ -161,7 +199,7 @@ pipeline:
 
 ```yaml
 site: github
-command: repos
+name: repos
 description: List user repositories
 strategy: header
 columns:
@@ -197,7 +235,7 @@ pipeline:
 
 ```yaml
 site: bilibili
-command: download
+name: download
 description: Download Bilibili video
 strategy: cookie
 browser: true
@@ -213,6 +251,7 @@ pipeline:
       document.querySelector('video')?.src || ''
   - select: data
   - download:
+      tool: yt-dlp
       url: "${{ data }}"
       output: "${{ args.bvid }}.mp4"
 ```
@@ -239,7 +278,11 @@ pipeline:
 | `filter` | Template condition string | Filtered array | No |
 | `sort` | Field string or `{by, order}` | Sorted array | No |
 | `limit` | Number or template string | Truncated array | No |
-| `download` | `{url, output}` | Downloaded file path | No |
+| `download` | `{tool: yt-dlp, url, output}`, `{type: article, url, output}`, or `{url}` | See below | No |
+
+`download` has three modes: `tool: yt-dlp` runs yt-dlp as a subprocess,
+`type: article` writes the fetched document to disk, and the default mode
+returns metadata only, without writing a file.
 
 ## Current Adapter Count
 

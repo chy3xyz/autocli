@@ -76,8 +76,14 @@ fn runList(io: std.Io, args: CliArgs, gpa: std.mem.Allocator, ctx: BuiltinContex
 
     var total_count: usize = 0;
 
+    // `autocli list <site>` narrows the listing to a single site.
+    const filter_site: ?[]const u8 = args.command;
+
     // Add built-ins
     for (builtin_metas) |m| {
+        if (filter_site) |wanted| {
+            if (!std.mem.eql(u8, m.site, wanted)) continue;
+        }
         const gop = try site_map.getOrPut(m.site);
         if (!gop.found_existing) {
             gop.value_ptr.* = std.ArrayList([]const u8).empty;
@@ -98,6 +104,9 @@ fn runList(io: std.Io, args: CliArgs, gpa: std.mem.Allocator, ctx: BuiltinContex
 
     // Add user adapters (override built-ins, so dedup against existing)
     for (user_metas) |m| {
+        if (filter_site) |wanted| {
+            if (!std.mem.eql(u8, m.site, wanted)) continue;
+        }
         const gop = try site_map.getOrPut(m.site);
         if (!gop.found_existing) {
             gop.value_ptr.* = std.ArrayList([]const u8).empty;
@@ -132,6 +141,22 @@ fn runList(io: std.Io, args: CliArgs, gpa: std.mem.Allocator, ctx: BuiltinContex
         }
     }.lessThan);
 
+    if (sites.items.len == 0) {
+        if (filter_site) |wanted| {
+            const message = try std.fmt.allocPrint(gpa, "{s}\n", .{wanted});
+            defer gpa.free(message);
+            try stdout.writeStreamingAll(io, i18n.t(
+                "未找到站点: ",
+                "No such site: ",
+                "サイトが見つかりません: ",
+                ctx.environ_map,
+            ));
+            try stdout.writeStreamingAll(io, message);
+        }
+        try stdout.writeStreamingAll(io, "\n");
+        return;
+    }
+
     for (sites.items) |site| {
         try stdout.writeStreamingAll(io, "  ");
         try stdout.writeStreamingAll(io, site);
@@ -157,8 +182,6 @@ fn runList(io: std.Io, args: CliArgs, gpa: std.mem.Allocator, ctx: BuiltinContex
         try stdout.writeStreamingAll(io, "\n");
     }
     try stdout.writeStreamingAll(io, "\n");
-
-    _ = args;
 }
 
 fn runDoctor(io: std.Io, gpa: std.mem.Allocator, environ_map: *const std.process.Environ.Map, ctx: BuiltinContext) !void {

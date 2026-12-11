@@ -1,10 +1,17 @@
 # AutoCLI Zig 架构文档 (ard.md)
 
+> 本文档在编码前起草，现已按实现更新。逐文件行数见 [docs/architecture.md](docs/architecture.md)，实现状态与已知限制见 [docs/design/implementation-status.md](docs/design/implementation-status.md)。
+
 ## 1. 项目概述
 
-将 Rust 实现的 AutoCLI 重写为 Zig 0.17.1。保持功能等价，利用 Zig 的 comptime 特性优化启动速度和二进制体积。
+将 Rust 实现的 AutoCLI 重写为 Zig 0.17.1：单一可执行文件、零运行时依赖、零第三方包，用声明式 YAML 适配器把网站变成命令行命令。
 
-**目标**: 单一可执行文件，零运行时依赖，支持 55+ 站点的 333 个命令。
+当前实现：
+
+- 61 个 Zig 文件，18,797 行（含测试与生成的适配器表）
+- 12 个测试套件、138 个测试，`zig build test` 全部通过且零泄漏
+- 345 个 YAML 适配器，分布在 56 个站点目录
+- 19 种 pipeline 步骤、34 个模板过滤器、8 个模板函数、5 种输出格式
 
 ## 2. 模块分解
 
@@ -12,212 +19,233 @@
 
 ```
 src/
-├── main.zig           # CLI 入口，参数解析，命令路由
+├── main.zig           # CLI 入口，参数解析，命令路由，信号处理
+├── cli/
+│   ├── args.zig       # 命令行解析（位置参数、具名参数、全局选项）
+│   ├── commands.zig   # 内置命令：list/doctor/completion/help/auth/search/generate/read
+│   ├── external.zig   # 外部 CLI 检测与透传
+│   ├── i18n.zig       # zh/en/ja 文案选择
+│   └── mod.zig
 ├── core/
-│   ├── mod.zig        # Strategy, CliCommand, Registry, Error
+│   ├── command.zig    # CliCommand 结构体、navigate_before、freeCliCommand
+│   ├── argdef.zig     # ArgDef、ArgType
 │   ├── strategy.zig   # public/cookie/header/intercept/ui
-│   ├── command.zig    # CliCommand 结构体
-│   ├── registry.zig   # 命令注册表
-│   ├── error.zig      # 错误类型和图标
-│   ├── page.zig       # IPage vtable 和选项结构
-│   └── args.zig       # ArgDef, ArgType
+│   ├── registry.zig   # 命令注册表与元数据
+│   ├── error.zig      # CliError 错误集、图标与错误码
+│   ├── ipage.zig      # IPage vtable 与选项结构
+│   ├── env.zig        # 环境变量读取、超时解析
+│   ├── http.zig       # HTTP 客户端封装、日志、超时
+│   ├── security.zig   # 路径穿越防护、URL 与 SSRF 检查
+│   └── mod.zig
 ├── pipeline/
-│   ├── mod.zig        # executor, context
-│   ├── executor.zig   # 步骤执行引擎
+│   ├── executor.zig   # 步骤执行引擎、重试、指标
 │   ├── context.zig    # PipelineContext
-│   ├── step_registry.zig  # StepHandler vtable 注册
+│   ├── registry.zig   # StepHandler vtable 与 StepRegistry
 │   ├── steps/
-│   │   ├── fetch.zig      # HTTP 请求
-│   │   ├── browser.zig    # navigate, click, type, wait, evaluate...
-│   │   ├── transform.zig  # select, map, filter, sort, limit
-│   │   ├── intercept.zig  # 网络拦截
-│   │   ├── tap.zig        # 状态管理桥接
-│   │   └── download.zig   # 媒体/文章下载
+│   │   ├── fetch.zig      # HTTP 请求、查询参数编码、并发 per-item fetch
+│   │   ├── browser.zig    # navigate/click/type/wait/press/evaluate/snapshot/screenshot/scroll/tap/intercept/collect
+│   │   ├── transform.zig  # select/map/filter/sort/limit
+│   │   └── download.zig   # 媒体与文章下载
 │   └── template/
-│       ├── mod.zig        # render_template, render_template_str
-│       ├── parser.zig     # 表达式解析器（手写的 Pratt parser）
-│       ├── evaluator.zig  # AST 求值
-│       └── filters.zig    # 16 个内置过滤器
+│       ├── mod.zig        # 表达式解析（Pratt）、求值、过滤器、函数
+│       └── tests.zig      # 模板单元测试
 ├── browser/
-│   ├── mod.zig        # BrowserBridge
-│   ├── daemon.zig     # HTTP daemon (port 19825)
-│   ├── daemon_client.zig  # HTTP 客户端
-│   ├── cdp.zig        # WebSocket CDP 协议
-│   ├── page.zig       # DaemonPage, CdpPage 实现
-│   ├── bridge.zig     # BrowserBridge 统一接口
-│   ├── types.zig      # DaemonCommand, DaemonResult
-│   ├── dom_helpers.zig    # DOM 工具
-│   └── stealth.zig    # 反检测
+│   ├── daemon.zig     # HTTP daemon (port 19825) + WebSocket
+│   ├── client.zig     # daemon HTTP 客户端
+│   ├── cdp.zig        # 直连 CDP 的 WebSocket 客户端
+│   ├── page.zig       # DaemonPage
+│   ├── bridge.zig     # BrowserBridge：选择 daemon 或 CDP
+│   ├── sandbox.zig    # SandboxPage：测试用模拟浏览器
+│   ├── dom.zig        # DOM 工具（JS 生成、XSS 转义）
+│   ├── stealth.zig    # 反检测补丁
+│   └── types.zig      # DaemonCommand、DaemonResult
 ├── output/
-│   ├── mod.zig        # render 分发
-│   ├── format.zig     # OutputFormat 枚举
-│   ├── render.zig     # 主渲染逻辑
-│   ├── table.zig      # ASCII 表格
-│   ├── json.zig       # JSON 输出
-│   ├── yaml.zig       # YAML 输出
-│   ├── csv.zig        # CSV 输出
-│   └── markdown.zig   # Markdown 表格
+│   ├── format.zig     # OutputFormat、RenderOptions
+│   ├── render.zig     # render 分发
+│   ├── table.zig / json.zig / yaml.zig / csv.zig / markdown.zig
+│   └── output_tests.zig
 ├── discovery/
-│   ├── mod.zig        # 适配器发现
-│   ├── yaml_parser.zig    # YAML → CliCommand
-│   └── builtin.zig    # comptime 嵌入内置适配器
+│   ├── yaml.zig       # YAML → CliCommand 解析
+│   ├── user.zig       # ~/.autocli/adapters/ 加载
+│   ├── builtin.zig    # 内置适配器列举与查找
+│   └── builtin_adapters.zig   # 构建期生成，勿手改
 ├── external/
-│   ├── mod.zig        # 外部 CLI 加载和执行
-│   └── loader.zig     # external-clis.yaml 解析
-└── ai/
-    ├── mod.zig        # AI 功能入口
-    ├── explore.zig    # 网站 API 探测
-    ├── generate.zig   # 适配器生成
-    ├── cascade.zig    # 认证策略探测
-    └── config.zig     # AI 配置和 token 管理
+│   └── mod.zig        # 外部 CLI 注册表与透传执行
+├── ai/
+│   ├── explore.zig    # 网站 API 探测（库，无 CLI 入口）
+│   ├── cascade.zig    # 认证策略探测（库，无 CLI 入口）
+│   ├── generate.zig   # 适配器生成（调用 autocli.ai）
+│   ├── client.zig     # autocli.ai HTTP 客户端
+│   ├── config.zig     # ~/.autocli/config.json 读写
+│   └── ai_tests.zig
+└── tests/
+    ├── integration.zig  # 沙箱 pipeline、指标、全部适配器解析校验
+    ├── yaml_fuzz.zig    # YAML 解析器模糊测试
+    └── http_compat.zig  # std.http 行为兼容性测试
 ```
 
 ## 3. 关键设计决策
 
 ### 3.1 Trait → Vtable
 
-Zig 没有 trait，使用 vtable + opaque pointer 模式：
+Zig 没有 trait，浏览器操作使用 vtable + opaque pointer：
 
 ```zig
-// core/page.zig
+// core/ipage.zig
 pub const IPage = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
     pub const VTable = struct {
-        goto: *const fn (*anyopaque, []const u8, ?GotoOptions) Error!void,
-        evaluate: *const fn (*anyopaque, []const u8) Error!Value,
-        click: *const fn (*anyopaque, []const u8) Error!void,
-        // ... 其他方法
-        close: *const fn (*anyopaque) Error!void,
+        goto: *const fn (*anyopaque, []const u8, ?GotoOptions) CliError!void,
+        evaluate: *const fn (*anyopaque, []const u8) CliError!json.Value,
+        click: *const fn (*anyopaque, []const u8) CliError!void,
+        // ... 共 21 个方法
+        close: *const fn (*anyopaque) CliError!void,
     };
 };
 ```
 
-### 3.2 async/await → 同步 + 线程池
+三个实现：`DaemonPage`（经本地 daemon 与 Chrome 扩展通信）、`CdpPage`（直连 CDP）、`SandboxPage`（测试用模拟浏览器）。
 
-Zig 0.17.1 已移除 async/await。采用同步 I/O + 线程池策略：
-- HTTP 请求: 使用 `std.http.Client`（阻塞式）
-- Browser 操作: 通过 HTTP/WebSocket 与 daemon 通信（同步）
-- 并发 fetch: 使用 `std.Thread` 手动管理并发
+### 3.2 async/await → 同步 I/O + 线程
 
-### 3.3 comptime 适配器嵌入
+Zig 0.17.1 已移除 async/await：
 
-替代 Rust 的 `build.rs` + `include!` 宏：
+- HTTP 请求使用阻塞式 `std.http.Client`
+- 浏览器操作通过 HTTP/WebSocket 与 daemon 或 CDP 同步通信
+- 只有 per-item fetch 使用 `std.Thread` 并发，每个线程一个独立 client（`std.http.Client` 不是线程安全的）；其余步骤顺序执行
 
-```zig
-// discovery/builtin.zig
-const builtin_adapters = blk: {
-    @setEvalBranchQuota(100000);
-    const adapters_dir = "../_def/AutoCLI/adapters";
-    // comptime 读取目录，生成适配器数组
-    break :blk // ... 生成的数组
-};
-```
+### 3.3 构建期嵌入适配器
+
+`build.zig` 在构建时递归扫描 `adapters/`，排序后生成 `src/discovery/builtin_adapters.zig`（字符串字面量数组），替代 Rust 的 `build.rs` + `include!`。
+
+运行时的适配器查找顺序（命中即用）：
+
+1. `~/.autocli/adapters/<site>/<command>.yaml`
+2. `~/.autocli/adapters/<site>_<command>.yaml`
+3. 相对当前工作目录的 `adapters/<site>/<command>.yaml`
+4. 构建期嵌入的那一份
+
+嵌入副本让内置命令在仓库目录之外也能执行且无需读文件；但被执行的适配器 YAML 仍在运行时解析，`list` 走的是只读元数据的快速路径。
 
 ### 3.4 JSON Value 类型
 
-使用 `std.json.Value` 作为动态数据类型，替代 Rust 的 `serde_json::Value`。
+使用 `std.json.Value` 作为动态数据类型，替代 `serde_json::Value`。对象键由调用方拥有：`ObjectMap.put` 只保存键切片，因此需要长期持有的键必须先 `dupe`，释放时逐键 `free`。
 
 ### 3.5 错误处理
 
 Zig 的错误联合类型替代 Rust 的 `thiserror`：
 
 ```zig
-pub const Error = error{
-    BrowserConnect,
-    AdapterLoad,
-    CommandExecution,
-    Config,
-    AuthRequired,
-    Timeout,
-    Argument,
-    EmptyResult,
-    Selector,
-    Pipeline,
-    Http,
-    Io,
-    Json,
-    Yaml,
+pub const CliError = error{
+    BrowserConnect, AdapterLoad, CommandExecution, Config,
+    AuthRequired, Timeout, Argument, EmptyResult, Selector,
+    Pipeline, Http, Io, Json, Yaml, OutOfMemory,
 };
 ```
+
+代码库不使用 `@panic`；错误在 `main.zig` 统一渲染为「图标 + 错误码 + 消息」。
+
+### 3.6 手写解析器
+
+YAML 解析器只覆盖适配器用到的子集，模板表达式用手写 Pratt parser，CDP 与 daemon 的 WebSocket 帧解析、HTTP daemon 全部基于标准库手写，因此项目零外部依赖。
 
 ## 4. 数据流
 
 ```
 User Input
     ↓
-main.zig (arg parsing)
+main.zig（parseArgs：站点、命令、位置参数、具名参数、全局选项）
     ↓
-Registry (discover adapters)
+内置命令？→ list / doctor / completion / help / auth / search / generate / read
+    ↓ 否
+外部 CLI 透传？（gh、docker、kubectl、obsidian、readwise、gws 与用户注册项）
+    ↓ 否
+适配器查找（用户 → 仓库 → 嵌入）
     ↓
-Route to: built-in / adapter / external CLI
+yaml.zig → CliCommand
     ↓
-Adapter → execute_command()
+参数绑定与校验（位置参数、默认值、具名覆盖、类型转换、required、choices）
     ↓
-Pipeline Executor (sequential steps)
+StepRegistry 注册 19 种步骤
     ↓
-    ├─ fetch → HTTP client
-    ├─ browser steps → BrowserBridge → Daemon/CDP
-    └─ transform → in-memory data manipulation
+需要浏览器？→ BrowserBridge（daemon 或 CDP）或 SandboxPage；必要时预导航
     ↓
-Output Renderer (table/json/yaml/csv/md)
+Pipeline Executor（顺序步骤、超时、浏览器步骤重试、逐步指标）
+    ├─ fetch     → std.http.Client
+    ├─ browser   → daemon / CDP
+    ├─ transform → 内存内数据变换
+    └─ download  → std.http.Client
     ↓
-stdout
+Output Renderer（table/json/yaml/csv/markdown）
+    ↓
+stdout 或 --output 文件
 ```
 
 ## 5. 依赖选择
 
 | Rust 依赖 | Zig 替代方案 | 说明 |
 |-----------|-------------|------|
-| clap | 手写参数解析 | Zig 标准库 `std.process.args` + 手动解析 |
+| clap | 手写参数解析 | `src/cli/args.zig` |
 | serde_json | std.json | Zig 0.17.1 内置 JSON 解析/序列化 |
-| serde_yaml | 手写 YAML 解析器 | 仅解析适配器 YAML，功能有限，可手写 |
-| reqwest | std.http.Client | Zig 标准库 HTTP 客户端 |
-| tokio | std.Thread | 同步 I/O + 线程池 |
-| pest | 手写 Pratt Parser | 模板表达式语法简单，手写 parser 更轻量 |
-| axum | std.http.Server | Zig 标准库 HTTP server（daemon 用） |
-| tungstenite | 手写 WebSocket | CDP 通信用，协议简单可手写 |
-| tracing | std.log | Zig 标准库日志 |
+| serde_yaml | 手写 YAML 解析器 | 仅解析适配器 YAML 子集 |
+| reqwest | std.http.Client | 标准库 HTTP 客户端 |
+| tokio | std.Thread | 同步 I/O + 按需线程 |
+| pest | 手写 Pratt Parser | 模板表达式语法简单 |
+| axum | std.http.Server | daemon 使用 |
+| tungstenite | 手写 WebSocket | CDP 与 daemon 通信 |
+| tracing | std.log | 标准库日志 |
 
 **结论**: 零外部依赖，全部使用 Zig 标准库 + 手写解析器。
 
-## 6. Pipeline Steps（14 种）
+## 6. Pipeline Steps（19 种）
 
 | Step | Category | Params | Browser |
 |------|----------|--------|---------|
 | fetch | HTTP | URL string / {url, method, headers, body, params} | No |
-| evaluate | Browser | JS expression string | Yes |
 | navigate | Browser | URL string / {url, settleMs} | Yes |
+| evaluate | Browser | JS expression string | Yes |
 | click | Browser | CSS selector string | Yes |
 | type | Browser | {selector, text} | Yes |
+| press | Browser | key | Yes |
 | wait | Browser | seconds / {time, selector, text} | Yes |
+| snapshot | Browser | options | Yes |
+| screenshot | Browser | options | Yes |
+| scroll | Browser | {times, direction} | Yes |
+| intercept | Browser | {pattern} | Yes |
+| tap | Browser | {store, action, capture, select, timeout} | Yes |
+| collect | Browser | {pattern, parse, keep} | Yes |
 | select | Transform | dotted path string | No |
 | map | Transform | object with template values | No |
 | filter | Transform | condition string | No |
 | sort | Transform | field string / {by, order} | No |
 | limit | Transform | number / template string | No |
-| intercept | Browser | {pattern} | Yes |
-| tap | Browser | {action, url} | Yes |
-| download | Download | {type, output, quality} | Yes |
+| download | Download | {items, output, subdir, filenamePrefix, tool} | 视来源而定 |
+
+每个步骤在 YAML 中是一个只含单个键的对象，键即步骤名。未知步骤名会让 pipeline 失败。
 
 ## 7. Template 表达式语法
 
 使用手写 Pratt parser 替代 pest PEG parser。
 
 **语法支持**:
-- 变量: `args.limit`, `item.title`, `index`
+- 变量: `args.limit`、`item.title`、`index`、`data`
 - 属性访问: `item.author.name`
-- 数组索引: `data[0].name`
+- 数组索引: `data[0].name`、`args['video-id']`
 - 算术: `+`, `-`, `*`, `/`, `%`
 - 比较: `>`, `<`, `>=`, `<=`, `==`, `!=`
 - 逻辑: `&&`, `||`, `!`
 - 三元: `condition ? true_expr : false_expr`
-- 管道过滤器: `expr | filter(args)`
-- 函数调用: `Math.min(a, b)`
+- 函数调用: `Math.min(a, b)`、`default(x)`、`len(x)`
+- 管道过滤器: `expr | filter`，参数可写成 `| f: a, b`、`| f a b` 或 `| f(a)`
 
-**16 个内置过滤器**:
-`default`, `join`, `upper`, `lower`, `trim`, `truncate`, `replace`, `keys`, `length`, `first`, `last`, `json`, `slugify`, `sanitize`, `ext`, `basename`
+**34 个内置过滤器**:
+`abs`, `basename`, `ceil`, `contains`, `default`, `endsWith`, `ext`, `first`, `float`, `floor`, `int`, `join`, `json`, `keys`, `last`, `length`, `lower`, `lowercase`, `replace`, `reverse`, `round`, `sanitize`, `slugify`, `split`, `startsWith`, `str`, `string`, `trim`, `truncate`, `unique`, `upper`, `uppercase`, `urldecode`, `urlencode`
+
+**8 个函数**: `Math.min`、`Math.max`、`Math.abs`、`Math.floor`、`Math.ceil`、`default`、`length`、`len`。
+
+未知的过滤器名原样透传输入值（不报错）；三元 true 分支里的 `:` 优先作为分支结束符。
 
 ## 8. Browser Bridge 架构
 
@@ -233,79 +261,92 @@ CLI Process
     Chrome Browser
 ```
 
-**IPage 方法**: goto, url, title, content, evaluate, wait_for_selector, wait_for_timeout, click, type_text, cookies, set_cookies, screenshot, snapshot, auto_scroll, tabs, switch_tab, close, intercept_requests, get_intercepted_requests, get_network_requests
+设置 `AUTOCLI_CDP_ENDPOINT` 时跳过 daemon，由 `CdpPage` 直连 CDP。
 
-## 9. 实现顺序
+**IPage 方法（21 个）**: goto, url, title, content, evaluate, wait_for_selector, wait_for_navigation, wait_for_timeout, click, type_text, cookies, set_cookies, screenshot, snapshot, auto_scroll, tabs, switch_tab, close, intercept_requests, get_intercepted_requests, get_network_requests
 
-### Phase 1: 基础框架
-1. `build.zig` - 项目配置
-2. `core/` - Strategy, Error, ArgDef, CliCommand, Registry
-3. `output/` - OutputFormat, RenderOptions, 基础 render
+## 9. CLI 层
 
-### Phase 2: Pipeline 核心
-4. `pipeline/template/` - Parser, Evaluator, Filters
-5. `pipeline/context.zig` - PipelineContext
-6. `pipeline/step_registry.zig` - StepHandler vtable
-7. `pipeline/steps/transform.zig` - select, map, filter, sort, limit
-8. `pipeline/steps/fetch.zig` - HTTP fetch
-9. `pipeline/executor.zig` - 步骤执行引擎
+**内置命令**: `list [site]`、`doctor`、`completion [--shell]`、`help`、`auth [token]`、`search <url>`、`generate <url> [goal=]`、`read <url> [format=] [output=]`，以及 `--daemon`。
 
-### Phase 3: Browser 支持
-10. `browser/types.zig` - Daemon 协议类型
-11. `browser/daemon.zig` - HTTP daemon
-12. `browser/daemon_client.zig` - HTTP 客户端
-13. `browser/cdp.zig` - CDP WebSocket 客户端
-14. `browser/page.zig` - DaemonPage, CdpPage
-15. `browser/bridge.zig` - BrowserBridge
-16. `pipeline/steps/browser.zig` - navigate, click, type, wait, evaluate...
+**全局选项**: `--format/-f`、`--limit/-l`、`--output/-o`、`--verbose`、`--sandbox`、`--step`、`--version/-v`、`--help/-h`。
 
-### Phase 4: 适配器发现
-17. `discovery/yaml_parser.zig` - YAML 解析
-18. `discovery/builtin.zig` - comptime 适配器嵌入
-19. `discovery/mod.zig` - 发现逻辑
+**适配器参数规则**:
+- 裸值按声明顺序绑定到 `positional: true` 的参数
+- `key=value` 与 `--key=value` 设置具名参数，后者覆盖前者
+- 值按声明类型转换；`int`、`number`、`bool` 无法解析时报错
+- 缺少 `required` 参数或取值不在 `choices` 内时，在 pipeline 执行前失败
+- 未提供的参数使用适配器 `default`
 
-### Phase 5: CLI 和集成
-20. `external/` - 外部 CLI 透传
-21. `ai/` - explore, generate, cascade
-22. `main.zig` - CLI 入口，动态子命令，built-in 命令
+**退出码**: 0 成功；1 一般错误（适配器缺失、解析失败、参数错误等）；130 被信号中断。
 
-## 10. 技术难点
+## 10. 适配器 YAML 能力
 
-### 10.1 YAML 解析
-适配器 YAML 结构简单且固定，手写递归下降解析器比引入外部库更轻量。
+顶层键：`site`、`name`（或别名 `command`）、`description`、`strategy`、`domain`、`browser`、`timeout_seconds`、`navigate_before`、`args`、`columns`、`pipeline`。
 
-### 10.2 comptime 文件系统读取
-Zig 的 `@embedFile` 只能嵌入单个文件。需要使用 `build.zig` 在构建时生成包含所有适配器的 Zig 源文件。
-
-### 10.3 HTTP Daemon
-使用 `std.http.Server` 实现简单的 HTTP daemon，处理 ping、version check、shutdown 等端点。
-
-### 10.4 CDP WebSocket
-Chrome DevTools Protocol 基于 JSON-RPC over WebSocket。需要手写 WebSocket 帧解析和 CDP 消息封装。
+- `columns`：内联 `[a, b]` 或块列表
+- `args`：map 形式（`limit:` + 属性）或 list 形式（`- name: limit` + 属性）；属性有 `type`、`required`、`positional`、`default`、`choices`、`description`
+- `timeout_seconds`：pipeline 超时；环境变量 `AUTOCLI_BROWSER_COMMAND_TIMEOUT` 优先
+- `navigate_before`：`true`（默认，按 `domain` 预导航）、`false`（跳过）或具体 URL；pipeline 以 `navigate` 开头时不预导航
+- 块标量 `|`、`|-`、`|+`、`>` 用于多行 JS
 
 ## 11. 配置和环境
 
-**环境变量**:
-- `OPENCLI_VERBOSE` - 启用详细输出
-- `OPENCLI_DAEMON_PORT` - Daemon 端口（默认 19825）
-- `OPENCLI_CDP_ENDPOINT` - 直接 CDP 端点
-- `OPENCLI_BROWSER_*_TIMEOUT` - 各种超时
+**环境变量**（`AUTOCLI_` 与 `OPENCLI_` 两种前缀都认）：
+- `AUTOCLI_VERBOSE` - 启用详细输出
+- `AUTOCLI_DAEMON_PORT` - Daemon 端口（默认 19825）
+- `AUTOCLI_CDP_ENDPOINT` - 直接 CDP 端点
+- `AUTOCLI_BROWSER_COMMAND_TIMEOUT` - pipeline 超时（默认 120 秒）
+- `AUTOCLI_BROWSER_CONNECT_TIMEOUT` - 连接预算（默认 30 秒）
+- `AUTOCLI_BROWSER_EXPLORE_TIMEOUT` - 探索预算（默认 120 秒）
+- `AUTOCLI_LANG` - 界面语言（zh/en/ja）
+- `AUTOCLI_API_BASE` - autocli.ai 接口地址（仅 HTTPS）
 
 **配置路径**:
 - `~/.autocli/adapters/` - 用户自定义适配器
-- `~/.autocli/config.json` - 认证 token
-- `~/.autocli/external-clis.yaml` - 外部 CLI 注册
+- `~/.autocli/config.json` - autocli.ai token 与可选 LLM 配置
+- `~/.autocli/external-clis.yaml` - 追加外部 CLI 注册
 
 ## 12. 测试策略
 
-- 单元测试: 每个模块的 `test` 块
-- 集成测试: 使用 mock IPage 测试 pipeline
-- 端到端测试: 针对 public API 命令（hackernews, devto 等）
+`zig build test` 运行 12 个套件、138 个测试，零泄漏：
 
-## 13. 二进制优化
+| 套件 | 覆盖 |
+|------|------|
+| core_tests | strategy、error、command、argdef、registry、env |
+| security_tests | 路径穿越、URL/SSRF 检查 |
+| pipeline_tests | 模板引擎、fetch、download |
+| output_render_tests | 五种渲染器 |
+| discovery_tests | YAML 解析（args 属性、块标量、别名、顶层键） |
+| browser_tests | DOM 工具与页面辅助 |
+| ai_tests | 配置解析、URL 构造、User-Agent |
+| i18n_tests | 语言判定 |
+| integration_tests | 沙箱 pipeline、指标、全部 345 个适配器解析 |
+| yaml_fuzz_tests | YAML 解析器健壮性 |
+| http_compat_tests | 固定 Zig 版本下 std.http 的行为 |
+| output_tests | `src/output/mod.zig`（仅 re-export，无测试块） |
 
-参考 Rust 的 release 配置：
-- LTO (Link Time Optimization): Zig 的 `-flto`
-- 单 codegen unit: `-fno-emit-bin` 后手动链接
-- Strip symbols: `--strip`
-- 目标: < 5MB 单一静态二进制文件
+每个模块根都带一个聚合 `test` 块，把子文件的单元测试纳入 `zig build test`；新增带测试的文件时必须挂到对应模块根上，否则测试不会执行。
+
+## 13. 二进制体积与发布
+
+实测 `zig build -Doptimize=ReleaseSafe`（未 strip）：
+
+| 目标 | 体积 |
+|------|------|
+| aarch64-macos | 2.7 MB（strip 后 2.4 MB） |
+| x86_64-macos | 3.0 MB |
+| x86_64-windows-gnu | 3.1 MB（另加 7.5 MB 的 `.pdb`） |
+| aarch64-linux-musl | 12.7 MB |
+| x86_64-linux-musl | 13.1 MB |
+
+`scripts/build-release.sh <version>` 构建上述五个目标；`scripts/install.sh` 从源码构建安装（需要 `git`、`curl`、Zig）。
+
+## 14. 已知限制
+
+- 没有异步 I/O：除 per-item fetch 外，步骤顺序执行
+- YAML 解析器只覆盖适配器子集：锚点、merge key、多文档、复杂 flow 集合都不支持
+- 未知过滤器名静默透传，写错过滤器名不会报错
+- 同一时间只有一个 Chrome 扩展持有命令槽（最新连接的生效）
+- Windows 目标可编译并在 CI 跑测试，但未做完整认证
+- `explore` 与 `cascade` 只有库实现，没有 CLI 入口；`generate` 直接把 URL 与 goal 交给 autocli.ai，不做本地浏览器探索

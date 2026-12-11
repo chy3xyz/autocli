@@ -7,13 +7,13 @@
 
 ## 1. Project Overview
 
-AutoCLI is a CLI tool that fetches structured data from websites using declarative YAML adapters. It supports 333+ commands across 55+ sites including Bilibili, Twitter/X, Reddit, YouTube, HackerNews, and Zhihu.
+AutoCLI is a CLI tool that fetches structured data from websites using declarative YAML adapters. It ships 345 commands across 56 sites including Bilibili, Twitter/X, Reddit, YouTube, HackerNews, and Zhihu.
 
 The Zig rewrite replaces the original Rust implementation with:
 
 - **Zero external dependencies** — uses only the Zig standard library
 - **Single binary** — no runtime dependencies, no dynamic linking
-- **Fast startup** — comptime adapter embedding, no runtime YAML parsing overhead
+- **Fast startup** — comptime adapter embedding; `list` needs no YAML parsing, and running a command parses exactly one adapter
 - **Memory safe** — explicit allocator discipline with debug leak detection
 
 ### Goals
@@ -306,6 +306,8 @@ if (isTruthy(val)) {
 ${{ expression }}
 ${{ expression | filter }}
 ${{ expression | filter: arg1, arg2 }}
+${{ expression | filter arg1 arg2 }}
+${{ expression | filter(arg1) }}
 ```
 
 ### 5.2 Parser
@@ -313,33 +315,53 @@ ${{ expression | filter: arg1, arg2 }}
 Hand-written Pratt parser (recursive descent with precedence climbing). No external PEG parser dependency.
 
 **Expression types:**
-- String literals: `"hello"`
-- Identifiers: `args.q`, `item.title`
+- Literals: `42`, `1.5`, `"hello"`, `'hello'`, `true`, `null`
+- Identifiers: `args`, `data`, `item`, `index`
 - Dot-path access: `data.items.0.title`
+- Index access: `args['video-id']`
+- Arithmetic: `+ - * / %`
+- Comparison: `== != < <= > >=`
+- Logic: `&&`, `||`, `!`
+- Ternary: `cond ? a : b`
+- Function calls: `Math.min(a, b)`, `default(x)`, `len(x)`
 - Pipe filters: `item.name | uppercase`
 
 ### 5.3 Filters
 
-16 built-in filters implemented in `applyFilter()`:
+34 filters implemented in `applyFilter()`, plus 8 functions in `callFunction()`.
+An unknown filter name returns the value unchanged.
 
-| Filter | Input | Args | Output | Description |
-|--------|-------|------|--------|-------------|
-| `uppercase` | string | — | string | Uppercase |
-| `lowercase` | string | — | string | Lowercase |
-| `trim` | string | — | string | Strip whitespace |
-| `replace` | string | old, new | string | String replace |
-| `split` | string | delim | array | Split string |
-| `join` | array | delim | string | Join array |
-| `contains` | string | sub | bool | Substring check |
-| `startsWith` | string | prefix | bool | Prefix check |
-| `endsWith` | string | suffix | bool | Suffix check |
-| `default` | any | fallback | any | Fallback if null/empty |
-| `length` | string/array | — | integer | Count chars/items |
-| `first` | array | — | any | First element |
-| `last` | array | — | any | Last element |
-| `reverse` | array | — | array | Reverse order |
-| `unique` | array | — | array | Deduplicate |
-| `json` | any | — | string | JSON stringify |
+| Filter | Args | Description |
+|--------|------|-------------|
+| `upper`, `uppercase` | — | Uppercase a string |
+| `lower`, `lowercase` | — | Lowercase a string |
+| `trim` | — | Strip surrounding whitespace |
+| `truncate` | length (default 50) | Cut a string and append `...` |
+| `replace` | old, new | Replace every occurrence |
+| `slugify` | — | Lowercase alphanumerics joined by `-` |
+| `sanitize` | — | Drop HTML tags |
+| `ext` | — | File extension including the dot |
+| `basename` | — | Text after the last `/` |
+| `string`, `str` | — | Convert to string |
+| `int` | — | Convert to integer, `0` when unparsable |
+| `float` | — | Convert to float, `0.0` when unparsable |
+| `abs` | — | Absolute value |
+| `round`, `ceil`, `floor` | — | Round a float |
+| `join` | separator (default `,`) | Join an array into a string |
+| `split` | separator (default `,`) | Split a string into an array |
+| `keys` | — | Object keys as an array |
+| `first`, `last` | — | First or last array element |
+| `reverse` | — | Reverse an array or a string |
+| `unique` | — | Deduplicate an array by string form |
+| `json` | — | JSON stringify |
+| `urlencode`, `urldecode` | — | Percent-encode or decode |
+| `default` | fallback | Used when the value is null, empty or false |
+| `length` | — | String length, array length or object key count |
+| `contains` | needle | Substring check, or array membership |
+| `startsWith`, `endsWith` | affix | Prefix or suffix check |
+
+Functions: `Math.min`, `Math.max`, `Math.abs`, `Math.floor`, `Math.ceil`,
+`default(x)`, `length(x)` and `len(x)`.
 
 ### 5.4 Template Context
 
@@ -461,15 +483,18 @@ pub const adapters = [_]BuiltinAdapter{
 };
 ```
 
-Zero runtime file I/O for built-in adapters.
+At run time the lookup order is user adapter (`~/.autocli/adapters/`, nested then flat), then `adapters/{site}/{command}.yaml` relative to the working directory, then the embedded copy. The embedded copy means a built-in command needs no file I/O and works from any directory.
 
 ### 7.3 YAML Parser (`yaml.zig`)
 
 Hand-written YAML parser (not spec-compliant). Handles the subset needed for adapters:
 - Key-value pairs
 - Nested objects (indented)
-- Arrays (`- item`)
-- Multi-line strings (`|` and `>`)
+- Arrays (`- item`) and inline lists (`[a, b]`)
+- Block scalars (`|` and `>`, with `-`/`+` chomping)
+- Argument definitions in map or list form, with `type`, `required`, `positional`, `default`, `choices`, `description`
+- `timeout_seconds` and `navigate_before`
+- `command:` as an alias of `name:`
 - Template expressions (`${{ ... }}`)
 
 ### 7.4 User Adapter Loader (`user.zig`)
@@ -517,21 +542,21 @@ Hand-written argument parser. No clap dependency.
 
 ```zig
 pub const CliArgs = struct {
-    site: ?[]const u8,
-    command: ?[]const u8,
-    format: ?[]const u8,
-    limit: ?i64,
-    output: ?[]const u8,
-    verbose: bool,
-    version_flag: bool,
-    sandbox: bool,
-    step: bool,
-    daemon: bool,
-    extra_args: std.StringHashMap([]const u8),
+    site: ?[]const u8 = null,
+    command: ?[]const u8 = null,
+    format: []const u8 = "table",
+    limit: ?u32 = null,
+    output: ?[]const u8 = null,
+    version_flag: bool = false,
+    verbose: bool = false,
+    step: bool = false,
+    sandbox: bool = false,
+    extra_args: std.StringHashMap(json.Value),
+    positionals: std.ArrayList([]const u8),
 };
 ```
 
-Supports: `--flag`, `--key=value`, `--key value`, positional args, `--` separator.
+Supports `--flag`, `--key=value`, `--key value` and positional arguments. The first two positionals are the site and the command; further bare values are kept in `positionals` and bound to the adapter's positional args. `key=value` pairs become named args. There is no `--` separator, and `--daemon` is handled in `main` before `parseArgs`.
 
 ### 9.2 Built-in Commands (`commands.zig`)
 
@@ -544,7 +569,7 @@ Supports: `--flag`, `--key=value`, `--key value`, positional args, `--` separato
 | `auth` | Token management |
 | `search` | Search adapters by keyword |
 | `generate` | AI-powered adapter generation |
-| `read` | Display parsed adapter structure |
+| `read` | Fetch an article through Chrome CDP and render it |
 
 ### 9.3 External CLI Passthrough (`external.zig`)
 
@@ -594,11 +619,17 @@ pipeline_mod.addImport("core", core_mod);
 | `core_tests` | `src/core/mod.zig` | — |
 | `pipeline_tests` | `src/pipeline/mod.zig` | core |
 | `output_tests` | `src/output/mod.zig` | core |
+| `output_render_tests` | `src/output/output_tests.zig` | core |
 | `discovery_tests` | `src/discovery/mod.zig` | core |
+| `browser_tests` | `src/browser/mod.zig` | core |
 | `security_tests` | `src/core/security.zig` | — |
+| `i18n_tests` | `src/cli/i18n.zig` | — |
+| `ai_tests` | `src/ai/ai_tests.zig` | core, browser, pipeline |
 | `integration_tests` | `src/tests/integration.zig` | core, pipeline, browser |
+| `yaml_fuzz_tests` | `src/tests/yaml_fuzz.zig` | core, discovery |
+| `http_compat_tests` | `src/tests/http_compat.zig` | core |
 
-All tests run via `zig build test`. 269 passing, zero memory leaks.
+All tests run via `zig build test`: 138 tests across 12 suites, all passing, zero memory leaks. Every module root carries an aggregating `test` block, so the unit tests in the files it imports are executed.
 
 ---
 
@@ -606,13 +637,13 @@ All tests run via `zig build test`. 269 passing, zero memory leaks.
 
 Zig's cross-compilation targets:
 
-| Target | Status | Binary Size |
+| Target | Status | Binary Size (ReleaseSafe, unstripped) |
 |--------|--------|-------------|
-| `aarch64-macos` | ✅ Primary dev platform | ~856 KB |
-| `x86_64-macos` | ✅ Cross-compiled | ~856 KB |
-| `x86_64-linux-musl` | ✅ Static binary | ~856 KB |
-| `aarch64-linux-musl` | ✅ Static binary | ~856 KB |
-| `x86_64-windows-gnu` | ⚠️ Untested | — |
+| `aarch64-macos` | ✅ Primary dev platform | 2.7 MB (2.4 MB stripped) |
+| `x86_64-macos` | ✅ Cross-compiled | 3.0 MB |
+| `x86_64-linux-musl` | ✅ Static binary | 13.1 MB |
+| `aarch64-linux-musl` | ✅ Static binary | 12.7 MB |
+| `x86_64-windows-gnu` | ✅ Cross-compiled, CI-tested | 3.1 MB plus a 7.5 MB `.pdb` |
 
 All Linux binaries are statically linked (musl). No glibc dependency.
 
@@ -640,7 +671,6 @@ All operations happen in dedicated Chrome windows, isolated from user browsing. 
 
 - [ ] Runtime plugin loading (`~/.autocli/plugins/`)
 - [ ] Adapter hot-reload (watch `~/.autocli/adapters/`)
-- [ ] Windows support
 - [ ] Rate limiting for API adapters
 - [ ] Adapter caching / ETags
 - [ ] Streaming output for large results

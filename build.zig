@@ -171,6 +171,14 @@ pub fn build(b: *std.Build) void {
     const run_discovery_tests = b.addRunArtifact(discovery_tests);
     test_step.dependOn(&run_discovery_tests.step);
 
+    // Browser 模块测试
+    const browser_tests = b.addTest(.{
+        .name = "browser_tests",
+        .root_module = browser_mod,
+    });
+    const run_browser_tests = b.addRunArtifact(browser_tests);
+    test_step.dependOn(&run_browser_tests.step);
+
     // Security tests (core security functions)
     const security_tests_mod = b.createModule(.{
         .root_source_file = b.path("src/core/security.zig"),

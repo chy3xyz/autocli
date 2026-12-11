@@ -47,7 +47,7 @@ Long-running HTTP server + WebSocket bridge. Started via `autocli --daemon`.
 **Connection management:**
 - One WebSocket connection at a time (single extension)
 - CLI requests block up to 60s waiting for extension response
-- `ResponseWaiter` uses mutex + polling (10ms intervals)
+- `ResponseWaiter` uses a mutex plus a condition variable (`waitTimeout`), so an idle request costs no CPU and wakes as soon as the response arrives
 
 ### DaemonPage (`src/browser/page.zig`)
 
@@ -106,12 +106,12 @@ Auto-selects between Daemon and CDP based on configuration:
 
 ```zig
 pub fn connect(self: *BrowserBridge) !IPage {
-    // 1. If OPENCLI_CDP_ENDPOINT is set → CdpPage
+    // 1. If AUTOCLI_CDP_ENDPOINT / OPENCLI_CDP_ENDPOINT is set → CdpPage
     // 2. Otherwise → DaemonPage via DaemonClient
 }
 ```
 
-Waits up to `READY_TIMEOUT_MS` (10s) for the daemon to become available.
+Waits up to `connect_timeout_ms` (30s by default, `AUTOCLI_BROWSER_CONNECT_TIMEOUT` or `OPENCLI_BROWSER_CONNECT_TIMEOUT`) for the daemon to become available.
 
 ## Chrome Extension (`extension/`)
 

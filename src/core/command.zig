@@ -72,6 +72,10 @@ pub fn freeCliCommand(allocator: std.mem.Allocator, cmd: CliCommand) void {
     allocator.free(cmd.name);
     allocator.free(cmd.description);
     if (cmd.domain) |d| allocator.free(d);
+    switch (cmd.navigate_before) {
+        .url => |u| allocator.free(u),
+        .bool => {},
+    }
     for (cmd.columns) |col| allocator.free(col);
     allocator.free(cmd.columns);
     for (cmd.args) |arg| {
@@ -114,12 +118,16 @@ pub fn freeJsonValue(allocator: std.mem.Allocator, val: json.Value) void {
 }
 
 test "CliCommand needsBrowser detects pipeline steps" {
-    const pipeline = &[_]json.Value{
-        .{ .object = std.StringHashMap(json.Value).init(std.testing.allocator) },
-    };
-    defer pipeline[0].object.deinit();
-    try pipeline[0].object.put("navigate", .{ .string = "https://example.com" });
+    const gpa = std.testing.allocator;
+    var obj = json.ObjectMap.empty;
+    defer {
+        var it = obj.iterator();
+        while (it.next()) |entry| gpa.free(entry.key_ptr.*);
+        obj.deinit(gpa);
+    }
+    try obj.put(gpa, try gpa.dupe(u8, "navigate"), .{ .string = "https://example.com" });
 
+    const pipeline = &[_]json.Value{.{ .object = obj }};
     const cmd = CliCommand{
         .site = "a",
         .name = "b",

@@ -239,6 +239,115 @@ test "template no markers returns string" {
     try expectJsonEqual(.{ .string = "plain text" }, result);
 }
 
+test "template filter colon argument" {
+    const gpa = std.testing.allocator;
+    const args = std.StringHashMap(json.Value).init(gpa);
+    const ctx = template.TemplateContext{ .args = args, .data = .null, .item = .{ .string = "" }, .index = 0 };
+    const result = try template.renderTemplateStr("${{ item | default: 'N/A' }}", ctx, gpa);
+    defer freeJsonValue(gpa, result);
+    try expectJsonEqual(.{ .string = "N/A" }, result);
+}
+
+test "template filter colon multiple arguments" {
+    const gpa = std.testing.allocator;
+    const args = std.StringHashMap(json.Value).init(gpa);
+    const ctx = template.TemplateContext{ .args = args, .data = .null, .item = .{ .string = "a-b" }, .index = 0 };
+    const result = try template.renderTemplateStr("${{ item | replace: '-', '+' }}", ctx, gpa);
+    defer freeJsonValue(gpa, result);
+    try expectJsonEqual(.{ .string = "a+b" }, result);
+}
+
+test "template filter parenthesized argument" {
+    const gpa = std.testing.allocator;
+    const args = std.StringHashMap(json.Value).init(gpa);
+    const ctx = template.TemplateContext{ .args = args, .data = .null, .item = .null, .index = 0 };
+    const result = try template.renderTemplateStr("${{ item | default('') }}", ctx, gpa);
+    defer freeJsonValue(gpa, result);
+    try expectJsonEqual(.{ .string = "" }, result);
+}
+
+test "template filter join with separator argument" {
+    const gpa = std.testing.allocator;
+    const args = std.StringHashMap(json.Value).init(gpa);
+    var arr = std.array_list.Managed(json.Value).init(gpa);
+    try arr.append(.{ .string = "x" });
+    try arr.append(.{ .string = "y" });
+    const ctx = template.TemplateContext{ .args = args, .data = .{ .array = arr }, .item = .null, .index = 0 };
+    defer {
+        var mut = arr;
+        mut.deinit();
+    }
+    const result = try template.renderTemplateStr("${{ data | join(', ') }}", ctx, gpa);
+    defer freeJsonValue(gpa, result);
+    try expectJsonEqual(.{ .string = "x, y" }, result);
+}
+
+test "template filter chain after colon argument" {
+    const gpa = std.testing.allocator;
+    const args = std.StringHashMap(json.Value).init(gpa);
+    const ctx = template.TemplateContext{ .args = args, .data = .null, .item = .{ .string = "" }, .index = 0 };
+    const result = try template.renderTemplateStr("${{ item | default: 'n/a' | uppercase }}", ctx, gpa);
+    defer freeJsonValue(gpa, result);
+    try expectJsonEqual(.{ .string = "N/A" }, result);
+}
+
+test "template filter space argument still works" {
+    const gpa = std.testing.allocator;
+    const args = std.StringHashMap(json.Value).init(gpa);
+    const ctx = template.TemplateContext{ .args = args, .data = .null, .item = .{ .string = "" }, .index = 0 };
+    const result = try template.renderTemplateStr("${{ item | default 'N/A' }}", ctx, gpa);
+    defer freeJsonValue(gpa, result);
+    try expectJsonEqual(.{ .string = "N/A" }, result);
+}
+
+test "template ternary colon is not a filter argument" {
+    const gpa = std.testing.allocator;
+    const args = std.StringHashMap(json.Value).init(gpa);
+    const ctx = template.TemplateContext{ .args = args, .data = .null, .item = .{ .string = "" }, .index = 0 };
+    const result = try template.renderTemplateStr("${{ item == '' ? item | default: 'x' : 'none' }}", ctx, gpa);
+    defer freeJsonValue(gpa, result);
+    try expectJsonEqual(.{ .string = "" }, result);
+}
+
+test "template ternary false branch accepts filter colon argument" {
+    const gpa = std.testing.allocator;
+    const args = std.StringHashMap(json.Value).init(gpa);
+    const ctx = template.TemplateContext{ .args = args, .data = .null, .item = .{ .string = "" }, .index = 0 };
+    const result = try template.renderTemplateStr("${{ item == 'zzz' ? 'yes' : item | default: 'no' }}", ctx, gpa);
+    defer freeJsonValue(gpa, result);
+    try expectJsonEqual(.{ .string = "no" }, result);
+}
+
+test "template contains filter" {
+    const gpa = std.testing.allocator;
+    const args = std.StringHashMap(json.Value).init(gpa);
+    const ctx = template.TemplateContext{ .args = args, .data = .null, .item = .{ .string = "Zig 0.17" }, .index = 0 };
+    const result = try template.renderTemplateStr("${{ item | contains: 'Zig' }}", ctx, gpa);
+    defer freeJsonValue(gpa, result);
+    try expectJsonEqual(.{ .bool = true }, result);
+}
+
+test "template startsWith and endsWith filters" {
+    const gpa = std.testing.allocator;
+    const args = std.StringHashMap(json.Value).init(gpa);
+    const ctx = template.TemplateContext{ .args = args, .data = .null, .item = .{ .string = "https://example.com/a.json" }, .index = 0 };
+    const starts = try template.renderTemplateStr("${{ item | startsWith: 'https' }}", ctx, gpa);
+    defer freeJsonValue(gpa, starts);
+    try expectJsonEqual(.{ .bool = true }, starts);
+    const ends = try template.renderTemplateStr("${{ item | endsWith: '.json' }}", ctx, gpa);
+    defer freeJsonValue(gpa, ends);
+    try expectJsonEqual(.{ .bool = true }, ends);
+}
+
+test "template lowercase filter" {
+    const gpa = std.testing.allocator;
+    const args = std.StringHashMap(json.Value).init(gpa);
+    const ctx = template.TemplateContext{ .args = args, .data = .null, .item = .{ .string = "Zig" }, .index = 0 };
+    const result = try template.renderTemplateStr("${{ item | lowercase }}", ctx, gpa);
+    defer freeJsonValue(gpa, result);
+    try expectJsonEqual(.{ .string = "zig" }, result);
+}
+
 fn freeJsonValue(allocator: std.mem.Allocator, val: json.Value) void {
     switch (val) {
         .string => |s| allocator.free(s),

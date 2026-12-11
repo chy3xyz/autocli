@@ -29,11 +29,13 @@ autocli doctor
 ```
 
 Checks:
-- Zig version
-- Daemon running status
-- Extension connection
-- Config directory existence
-- Adapter count
+- Chrome or Chromium running
+- Daemon reachable on the configured port
+- Extension connected to the daemon
+- External CLIs on `PATH`: `gh`, `docker`, `kubectl`, `obsidian`, `readwise`, `gws`
+- CDP endpoint, when one is configured
+- Config file `~/.autocli/config.json`
+- A sample of three embedded adapters parses
 
 ### `help`
 
@@ -56,11 +58,11 @@ autocli completion --shell fish      # Fish completions
 
 ### `search`
 
-Search adapters by keyword.
+Search autocli.ai for adapters matching a URL. Requires a token (`autocli auth <token>`); the raw API response is printed.
 
 ```bash
-autocli search bilibili
-autocli search "video download"
+autocli search https://www.bilibili.com
+autocli search bilibili.com
 ```
 
 ### `auth`
@@ -86,13 +88,37 @@ autocli read https://example.com/article format=html    # raw HTML content
 autocli read https://example.com/article output=article.md  # save to file
 ```
 
+`read` takes `format=` and `output=` as named arguments; the global `--format`
+and `--output` flags are not used by this command.
+
 ### `generate`
 
-Generate an adapter YAML file using AI.
+Ask autocli.ai to generate an adapter YAML file. Requires a token (`autocli auth <token>`); the generated YAML is printed.
 
 ```bash
 autocli generate https://example.com
+autocli generate https://example.com goal=hot
 ```
+
+## Adapter Arguments
+
+Arguments declared by an adapter are passed on the command line:
+
+```bash
+autocli bilibili search "zig programming"      # positional, bound in declaration order
+autocli bilibili search query="zig programming" # named
+autocli bilibili search --query="zig programming"
+autocli hackernews top limit=5                  # named
+autocli hackernews top --limit 5                # global flag, always sets `limit`
+```
+
+Rules:
+
+- Bare values bind to the adapter's `positional: true` arguments in declaration order.
+- `key=value` and `--key=value` set named arguments; the last one wins.
+- A value is converted to the declared `type`; `int`, `number` and `bool` reject values that do not parse.
+- A missing `required` argument, or a value outside `choices`, fails before the pipeline runs.
+- Arguments that are not provided fall back to the adapter's `default`.
 
 ## Global Options
 
@@ -181,7 +207,7 @@ Markdown table.
 
 ```bash
 # Basic usage
-autocli hackernews front
+autocli hackernews top
 autocli bilibili hot --limit 5
 autocli youtube transcript "dQw4w9WgXcQ"
 
@@ -189,13 +215,13 @@ autocli youtube transcript "dQw4w9WgXcQ"
 autocli hackernews top --format json
 
 # Save to file
-autocli reddit programming --format csv --output stories.csv
+autocli hackernews top --format csv --output stories.csv
 
 # Verbose mode
-AUTOCLI_VERBOSE=1 autocli hackernews front
+AUTOCLI_VERBOSE=1 autocli hackernews top
 
 # Sandbox mode (no browser)
-autocli --sandbox test jsonplaceholder
+autocli --sandbox test hn_simple
 
 # Step-by-step debugging
 autocli --step bilibili hot

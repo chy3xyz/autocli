@@ -113,3 +113,34 @@ test "userAgent identifies the tool and version" {
     const ua = config.userAgent();
     try std.testing.expect(std.mem.startsWith(u8, ua, "autocli/"));
 }
+
+test "parseConfig reads the autocli_token key" {
+    var cfg = try config.parseConfig(std.testing.allocator, "{\"autocli_token\": \"abc123\"}");
+    defer cfg.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("abc123", cfg.autocli_token.?);
+}
+
+test "parseConfig still reads the legacy autocli-token key" {
+    var cfg = try config.parseConfig(std.testing.allocator, "{\"autocli-token\": \"legacy\"}");
+    defer cfg.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("legacy", cfg.autocli_token.?);
+}
+
+test "parseConfig prefers autocli_token when both spellings are present" {
+    var cfg = try config.parseConfig(std.testing.allocator, "{\"autocli_token\": \"current\", \"autocli-token\": \"legacy\"}");
+    defer cfg.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("current", cfg.autocli_token.?);
+}
+
+test "parseConfig keeps the llm block" {
+    var cfg = try config.parseConfig(std.testing.allocator, "{\"autocli_token\": \"t\", \"llm\": {\"endpoint\": \"https://api.example.com\", \"apikey\": \"k\", \"modelname\": \"m\"}}");
+    defer cfg.deinit(std.testing.allocator);
+    try std.testing.expect(cfg.llm.isConfigured());
+}
+
+test "parseConfig returns an empty config for malformed JSON" {
+    var cfg = try config.parseConfig(std.testing.allocator, "{not json");
+    defer cfg.deinit(std.testing.allocator);
+    try std.testing.expect(cfg.autocli_token == null);
+    try std.testing.expect(!cfg.llm.isConfigured());
+}

@@ -135,6 +135,7 @@ pub fn main(init: std.process.Init) !void {
             gpa.free(entry.key_ptr.*);
         }
         args.extra_args.deinit();
+        args.positionals.deinit(gpa);
     }
 
     // Detect verbose mode from env or flag
@@ -262,6 +263,15 @@ fn executeSiteCommand(io: std.Io, gpa: std.mem.Allocator, args: CliArgs, environ
     if (adapter_content == null) adapter_content = tryLoadFile(io, gpa, user_path2);
     if (adapter_content == null) adapter_content = tryLoadFile(io, gpa, builtin_path);
 
+    // Every built-in adapter is also compiled into the binary, so a command
+    // works from any working directory even without the repository checkout.
+    if (adapter_content == null) {
+        if (discovery.findBuiltinAdapter(site, command)) |embedded| {
+            if (verbose) logVerbose(io, "adapter from embedded builtin", .{});
+            adapter_content = try gpa.dupe(u8, embedded);
+        }
+    }
+
     const loaded = adapter_content orelse {
         try printError(io, gpa, CliError.AdapterLoad, "adapter not found");
         return;
@@ -275,34 +285,22 @@ fn executeSiteCommand(io: std.Io, gpa: std.mem.Allocator, args: CliArgs, environ
         try printError(io, gpa, err, "failed to parse adapter");
         return;
     };
-    defer {
-        gpa.free(cmd.site);
-        gpa.free(cmd.name);
-        gpa.free(cmd.description);
-        if (cmd.domain) |d| gpa.free(d);
-        for (cmd.columns) |col| gpa.free(col);
-        gpa.free(cmd.columns);
-        for (cmd.args) |arg| {
-            gpa.free(arg.name);
-            if (arg.description) |desc| gpa.free(desc);
-            if (arg.choices) |choices| {
-                for (choices) |c| gpa.free(c);
-                gpa.free(choices);
-            }
-            if (arg.default) |default_val| freeJsonValue(gpa, default_val);
-        }
-        gpa.free(cmd.args);
-        if (cmd.pipeline) |pipeline| {
-            for (pipeline) |step| freeJsonValue(gpa, step);
-            gpa.free(pipeline);
-        }
-    }
+    defer core.freeCliCommand(gpa, cmd);
 
     if (verbose) logVerbose(io, "strategy={s} needs_browser={}", .{ @tagName(cmd.strategy), cmd.needsBrowser() });
 
     // Build args hashmap from CLI args and defaults
     var pipeline_args = std.StringHashMap(json.Value).init(gpa);
     defer pipeline_args.deinit();
+
+    // Bare positionals bind to the adapter's positional args, in order.
+    var positional_index: usize = 0;
+    for (cmd.args) |arg_def| {
+        if (!arg_def.positional) continue;
+        if (positional_index >= args.positionals.items.len) break;
+        try pipeline_args.put(arg_def.name, json.Value{ .string = args.positionals.items[positional_index] });
+        positional_index += 1;
+    }
 
     // Add default args from adapter (only if not already provided)
     for (cmd.args) |arg_def| {
@@ -322,6 +320,60 @@ fn executeSiteCommand(io: std.Io, gpa: std.mem.Allocator, args: CliArgs, environ
     // Add -l/--limit flag as 'limit' in pipeline_args
     if (args.limit) |limit_val| {
         try pipeline_args.put("limit", json.Value{ .integer = @as(i64, limit_val) });
+    }
+
+    // Validate and coerce every declared argument.
+    for (cmd.args) |arg_def| {
+        const value = pipeline_args.get(arg_def.name) orelse {
+            if (arg_def.required) {
+                const message = try std.fmt.allocPrint(gpa, "missing required argument '{s}'", .{arg_def.name});
+                defer gpa.free(message);
+                try printError(io, gpa, CliError.Argument, message);
+                return;
+            }
+            continue;
+        };
+
+        if (arg_def.choices) |choices| {
+            var text_buf: [64]u8 = undefined;
+            const text = argValueText(value, &text_buf);
+            var matched = false;
+            for (choices) |choice| {
+                if (std.mem.eql(u8, choice, text)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                const joined = try std.mem.join(gpa, ", ", choices);
+                defer gpa.free(joined);
+                const message = try std.fmt.allocPrint(
+                    gpa,
+                    "argument '{s}' must be one of: {s}",
+                    .{ arg_def.name, joined },
+                );
+                defer gpa.free(message);
+                try printError(io, gpa, CliError.Argument, message);
+                return;
+            }
+        }
+
+        if (value == .string) {
+            switch (coerceArgValue(arg_def.arg_type, value.string)) {
+                .unchanged => {},
+                .value => |new_value| try pipeline_args.put(arg_def.name, new_value),
+                .invalid => {
+                    const message = try std.fmt.allocPrint(
+                        gpa,
+                        "argument '{s}' must be of type {s}",
+                        .{ arg_def.name, @tagName(arg_def.arg_type) },
+                    );
+                    defer gpa.free(message);
+                    try printError(io, gpa, CliError.Argument, message);
+                    return;
+                },
+            }
+        }
     }
 
     // Create step registry
@@ -391,9 +443,17 @@ fn executeSiteCommand(io: std.Io, gpa: std.mem.Allocator, args: CliArgs, environ
             }
 
             if (!pipeline_starts_with_navigate) {
-                if (cmd.domain) |domain| {
-                    const url = try std.fmt.allocPrint(gpa, "https://{s}", .{domain});
-                    defer gpa.free(url);
+                var pre_url: ?[]u8 = null;
+                defer if (pre_url) |url| gpa.free(url);
+                switch (cmd.navigate_before) {
+                    .bool => |enabled| if (enabled) {
+                        if (cmd.domain) |domain| {
+                            pre_url = try std.fmt.allocPrint(gpa, "https://{s}", .{domain});
+                        }
+                    },
+                    .url => |url| pre_url = try gpa.dupe(u8, url),
+                }
+                if (pre_url) |url| {
                     if (verbose) logVerbose(io, "pre-navigate to {s}", .{url});
                     try maybe_page.?.goto(url, null);
                 }
@@ -401,7 +461,13 @@ fn executeSiteCommand(io: std.Io, gpa: std.mem.Allocator, args: CliArgs, environ
         }
 
         if (verbose) logVerbose(io, "executing pipeline ({d} steps)", .{pipeline.len});
-        const timeout_ms = getCommandTimeoutMs(environ_map);
+        // An explicit environment variable wins over the adapter's own value.
+        const timeout_ms = if (core.env.first(environ_map, &core.env.command_timeout_names) != null)
+            getCommandTimeoutMs(environ_map)
+        else if (cmd.timeout_seconds) |seconds|
+            seconds * std.time.ms_per_s
+        else
+            getCommandTimeoutMs(environ_map);
         var metrics = ExecutionMetrics.init(gpa);
         defer metrics.deinit();
         const result = executePipeline(gpa, io, maybe_page, pipeline, pipeline_args, &registry, .{ .timeout_ms = timeout_ms, .step_mode = args.step }, &metrics) catch |err| {
@@ -587,4 +653,41 @@ fn getDaemonPort(environ_map: *const std.process.Environ.Map) u16 {
 
 fn getCommandTimeoutMs(environ_map: *const std.process.Environ.Map) u64 {
     return core.env.secondsToMs(environ_map, &core.env.command_timeout_names, 120);
+}
+
+/// Text form of an argument value, for `choices` validation.
+fn argValueText(value: json.Value, buf: []u8) []const u8 {
+    return switch (value) {
+        .string => |s| s,
+        .integer => |n| std.fmt.bufPrint(buf, "{d}", .{n}) catch "",
+        .float => |f| std.fmt.bufPrint(buf, "{d}", .{f}) catch "",
+        .bool => |b| if (b) "true" else "false",
+        else => "",
+    };
+}
+
+const CoercedArg = union(enum) { unchanged, value: json.Value, invalid };
+
+/// Convert a CLI string to the declared argument type.
+fn coerceArgValue(arg_type: core.ArgType, text: []const u8) CoercedArg {
+    return switch (arg_type) {
+        .str => .unchanged,
+        .int => blk: {
+            const n = std.fmt.parseInt(i64, text, 10) catch break :blk .invalid;
+            break :blk .{ .value = json.Value{ .integer = n } };
+        },
+        .number => blk: {
+            const f = std.fmt.parseFloat(f64, text) catch break :blk .invalid;
+            break :blk .{ .value = json.Value{ .float = f } };
+        },
+        .bool, .boolean => blk: {
+            if (std.mem.eql(u8, text, "true") or std.mem.eql(u8, text, "1")) {
+                break :blk .{ .value = json.Value{ .bool = true } };
+            }
+            if (std.mem.eql(u8, text, "false") or std.mem.eql(u8, text, "0")) {
+                break :blk .{ .value = json.Value{ .bool = false } };
+            }
+            break :blk .invalid;
+        },
+    };
 }

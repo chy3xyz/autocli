@@ -282,6 +282,12 @@ const Lexer = struct {
 const Parser = struct {
     lexer: *Lexer,
     current: Token,
+    /// True while parsing the true branch of a ternary. A `:` there ends the
+    /// branch, so it must not be read as a filter-argument separator.
+    in_ternary_branch: bool = false,
+    /// True while parsing a filter argument. A `|` there belongs to the outer
+    /// filter chain, so it must not start a new pipe inside the argument.
+    in_filter_arg: bool = false,
 
     const ParseError = error{ OutOfMemory, InvalidCharacter, Overflow };
 
@@ -298,7 +304,10 @@ const Parser = struct {
         const expr = try self.parseOr();
         if (self.current == .QMark) {
             try self.advance();
+            const saved_branch = self.in_ternary_branch;
+            self.in_ternary_branch = true;
             const if_true = try self.parseOr();
+            self.in_ternary_branch = saved_branch;
             if (self.current == .Colon) {
                 try self.advance();
                 const if_false = try self.parseOr();
@@ -534,7 +543,7 @@ const Parser = struct {
                     .args = try args.toOwnedSlice(self.lexer.allocator),
                 } };
             }
-            if (self.current == .Pipe) {
+            if (self.current == .Pipe and !self.in_filter_arg) {
                 try self.advance();
                 const filter_name = switch (self.current) {
                     .Ident => self.current.Ident,
@@ -543,12 +552,30 @@ const Parser = struct {
                 if (self.current == .Ident) {
                     try self.advance();
                 }
+
+                // Both `| filter: a, b` and `| filter a b` pass arguments. The
+                // colon form is only taken outside a ternary true branch,
+                // where `:` terminates the branch instead.
+                if (self.current == .Colon and !self.in_ternary_branch) {
+                    try self.advance();
+                }
+
                 var filter_args = std.ArrayList(*const Expr).empty;
-                while (self.current == .Ident or self.current == .String or self.current == .Int or self.current == .Float) {
+                const saved_arg = self.in_filter_arg;
+                self.in_filter_arg = true;
+                while (self.current == .Ident or self.current == .String or
+                    self.current == .Int or self.current == .Float or
+                    self.current == .BoolLit or self.current == .NullLit or
+                    self.current == .LParen or self.current == .Bang)
+                {
                     const farg_ptr = try self.lexer.allocator.create(Expr);
                     farg_ptr.* = try self.parseOr();
                     try filter_args.append(self.lexer.allocator, farg_ptr);
+                    if (self.current == .Comma) {
+                        try self.advance();
+                    }
                 }
+                self.in_filter_arg = saved_arg;
                 const expr_ptr = try self.lexer.allocator.create(Expr);
                 expr_ptr.* = expr;
                 expr = Expr{ .Pipe = .{
@@ -1174,7 +1201,7 @@ fn applyFilter(name: []const u8, input: json.Value, args: []const json.Value, al
                 }
                 break :blk .{ .string = "" };
             },
-            else => input,
+            else => try copyJsonValue(allocator, input),
         };
     }
     if (std.mem.eql(u8, name, "basename")) {
@@ -1188,7 +1215,7 @@ fn applyFilter(name: []const u8, input: json.Value, args: []const json.Value, al
     }
     if (std.mem.eql(u8, name, "string") or std.mem.eql(u8, name, "str")) {
         return switch (input) {
-            .string => input,
+            .string => |s| .{ .string = try allocator.dupe(u8, s) },
             .null => .{ .string = "" },
             .integer => |n| .{ .string = try std.fmt.allocPrint(allocator, "{}", .{n}) },
             .float => |f| .{ .string = try std.fmt.allocPrint(allocator, "{}", .{f}) },
@@ -1270,7 +1297,7 @@ fn applyFilter(name: []const u8, input: json.Value, args: []const json.Value, al
                 errdefer keys.deinit();
                 var it = obj.iterator();
                 while (it.next()) |entry| {
-                    try keys.append(.{ .string = entry.key_ptr.* });
+                    try keys.append(.{ .string = try allocator.dupe(u8, entry.key_ptr.*) });
                 }
                 break :blk .{ .array = keys };
             },
@@ -1279,13 +1306,13 @@ fn applyFilter(name: []const u8, input: json.Value, args: []const json.Value, al
     }
     if (std.mem.eql(u8, name, "first")) {
         return switch (input) {
-            .array => |arr| if (arr.items.len > 0) arr.items[0] else .null,
+            .array => |arr| if (arr.items.len > 0) try copyJsonValue(allocator, arr.items[0]) else .null,
             else => .null,
         };
     }
     if (std.mem.eql(u8, name, "last")) {
         return switch (input) {
-            .array => |arr| if (arr.items.len > 0) arr.items[arr.items.len - 1] else .null,
+            .array => |arr| if (arr.items.len > 0) try copyJsonValue(allocator, arr.items[arr.items.len - 1]) else .null,
             else => .null,
         };
     }
@@ -1297,7 +1324,7 @@ fn applyFilter(name: []const u8, input: json.Value, args: []const json.Value, al
                 var i: usize = arr.items.len;
                 while (i > 0) {
                     i -= 1;
-                    try result.append(arr.items[i]);
+                    try result.append(try copyJsonValue(allocator, arr.items[i]));
                 }
                 break :blk .{ .array = result };
             },
@@ -1333,12 +1360,12 @@ fn applyFilter(name: []const u8, input: json.Value, args: []const json.Value, al
                     }
                     if (!found) {
                         try seen.append(try allocator.dupe(u8, key));
-                        try result.append(item);
+                        try result.append(try copyJsonValue(allocator, item));
                     }
                 }
                 break :blk .{ .array = result };
             },
-            else => input,
+            else => try copyJsonValue(allocator, input),
         };
     }
     if (std.mem.eql(u8, name, "split")) {
@@ -1429,10 +1456,12 @@ fn applyFilter(name: []const u8, input: json.Value, args: []const json.Value, al
 
     // Existing filters
     if (std.mem.eql(u8, name, "default")) {
+        // The caller frees `input` and every filter argument after this
+        // returns, so the result must be an owned copy.
         if (!isTruthy(input)) {
-            if (args.len > 0) return args[0];
+            if (args.len > 0) return try copyJsonValue(allocator, args[0]);
         }
-        return input;
+        return try copyJsonValue(allocator, input);
     }
     if (std.mem.eql(u8, name, "length")) {
         return switch (input) {
@@ -1442,7 +1471,53 @@ fn applyFilter(name: []const u8, input: json.Value, args: []const json.Value, al
             else => .{ .integer = 0 },
         };
     }
-    return input;
+
+    // Documented aliases of `upper` / `lower`.
+    if (std.mem.eql(u8, name, "uppercase")) {
+        return switch (input) {
+            .string => |s| .{ .string = try std.ascii.allocUpperString(allocator, s) },
+            else => try copyJsonValue(allocator, input),
+        };
+    }
+    if (std.mem.eql(u8, name, "lowercase")) {
+        return switch (input) {
+            .string => |s| .{ .string = try std.ascii.allocLowerString(allocator, s) },
+            else => try copyJsonValue(allocator, input),
+        };
+    }
+
+    // Predicate filters: they return a bool, so `filter:` steps can use them.
+    if (std.mem.eql(u8, name, "contains")) {
+        const needle: []const u8 = if (args.len > 0 and args[0] == .string) args[0].string else "";
+        return switch (input) {
+            .string => |s| .{ .bool = std.mem.indexOf(u8, s, needle) != null },
+            .array => |a| blk: {
+                for (a.items) |item| {
+                    if (item == .string and std.mem.eql(u8, item.string, needle)) break :blk .{ .bool = true };
+                }
+                break :blk .{ .bool = false };
+            },
+            else => .{ .bool = false },
+        };
+    }
+    if (std.mem.eql(u8, name, "startsWith")) {
+        const prefix: []const u8 = if (args.len > 0 and args[0] == .string) args[0].string else "";
+        return switch (input) {
+            .string => |s| .{ .bool = std.mem.startsWith(u8, s, prefix) },
+            else => .{ .bool = false },
+        };
+    }
+    if (std.mem.eql(u8, name, "endsWith")) {
+        const suffix: []const u8 = if (args.len > 0 and args[0] == .string) args[0].string else "";
+        return switch (input) {
+            .string => |s| .{ .bool = std.mem.endsWith(u8, s, suffix) },
+            else => .{ .bool = false },
+        };
+    }
+
+    // Unknown filter names pass the value through unchanged. The caller
+    // frees `input`, so the pass-through has to be a copy.
+    return try copyJsonValue(allocator, input);
 }
 fn copyJsonValue(allocator: std.mem.Allocator, val: json.Value) CliError!json.Value {
     switch (val) {

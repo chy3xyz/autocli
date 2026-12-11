@@ -44,6 +44,20 @@ pub fn discoverBuiltinAdapters(allocator: std.mem.Allocator, registry: *Registry
     return count;
 }
 
+/// Compile-time content of a built-in adapter, looked up by site and command.
+///
+/// This is what lets a command run from any working directory: the adapter
+/// text is in the binary, so no file has to be read.
+pub fn findBuiltinAdapter(site: []const u8, name: []const u8) ?[]const u8 {
+    for (builtin_adapters) |adapter| {
+        const meta = metaFromPath(adapter.path) orelse continue;
+        if (std.mem.eql(u8, meta.site, site) and std.mem.eql(u8, meta.name, name)) {
+            return adapter.content;
+        }
+    }
+    return null;
+}
+
 /// Fast list of built-in adapter metadata without YAML parsing.
 /// The returned slice points into compile-time data; caller does not need to free items.
 pub fn listBuiltinAdapters() []const AdapterMeta {

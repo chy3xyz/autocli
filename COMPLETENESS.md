@@ -1,9 +1,9 @@
 # AutoCLI — Zig 移植版
 
-**评估时间**: 2026-05-21
+**评估时间**: 2026-05-21（Zig 侧数据已于 2026-12-11 按当前实现复核）
 **Rust 参考版本**: v0.3.2
 **Zig 版本**: 0.17.1
-**对齐度**: 98%
+**说明**: Rust 侧的对比数字来自原始评估，本次未重新核对；Zig 侧数字已按当前代码更新
 
 ---
 
@@ -15,7 +15,7 @@ Rust 版 AutoCLI 已经是成熟产品。Zig 重写不是简单的语言迁移�
 
 ```
 $ ls -lh zig-out/bin/autocli
--rwxr-xr-x  1  staff   2.1M  autocli        # 单个静态文件
+-rwxr-xr-x  1  staff   2.7M  autocli        # ReleaseSafe，未 strip（strip 后 2.4M）
 
 $ ldd zig-out/bin/autocli
 not a dynamic executable                    # macOS/Linux 均静态链接
@@ -30,7 +30,7 @@ Rust 默认链接 glibc，跨 Linux 发行版需 `musl` target 或打包。Zig �
 ```
 build.zig                     Rust build.rs
 ───────────────               ───────────────
-扫描 _def/adapters/            扫描 adapters/
+扫描 adapters/                 扫描 adapters/
 生成 builtin_adapters.zig      生成 include_str!()  
 编译进 .rodata                 编译进 .rodata
                                
@@ -72,7 +72,7 @@ pub fn jsonParse(comptime T: type, ...) !T { ... }
 | HTTP 客户端 | `reqwest`（链接 OpenSSL/native-tls） | `std.http.Client`（纯 Zig） |
 | WebSocket | `tungstenite` | 手写帧解析（256 行） |
 | JSON | `serde_json` | `std.json` |
-| YAML | `serde_yaml` | 手写递归下降解析器（455 行） |
+| YAML | `serde_yaml` | 手写解析器（1339 行） |
 | TLS | `native-tls` | `std.crypto.tls`（链接系统 Security.framework） |
 | Shell 补全 | 模板字符串 | 编译期生成 |
 
@@ -94,7 +94,7 @@ Executed in   48.15 secs    # Rust 版（冷缓存）
 
 | 维度 | Rust | Zig |
 |------|------|-----|
-| 总代码行数 | 15,382 | 14,313 |
+| 总代码行数 | 15,382 | 18,797（61 个文件，含测试与生成的适配器表） |
 | 外部依赖 | 8 crates + 传递 | 0 |
 | 构建系统 | Cargo.toml + build.rs | build.zig（一个文件） |
 | 异步模型 | async/await（需 tokio） | 同步 IO + 线程池 |
@@ -130,7 +130,7 @@ Executed in   48.15 secs    # Rust 版（冷缓存）
 | NavigateBefore 枚举 | Bool, Url | 联合体 Bool, Url | ✅ | |
 | Registry 结构体 | 完整 API | 完整 API | ✅ | register/get/listSites/listCommands/commandCount |
 | ArgDef / ArgType | 完整 | 完整 | ✅ | |
-| CliError — 变体 | 14 种 | 16 种 | ✅ | 所有 Rust 变体都有; Zig 额外加了 OutOfMemory |
+| CliError — 变体 | 14 种 | 16 种 | ✅ | 所有 Rust 变体都有; Zig 额外加了 OutOfMemory 与 ExternalCli |
 | CliError — code() | ✅ | ✅ | ✅ | 错误码完全对齐 |
 | CliError — icon() | ✅ | ✅ | ✅ | Emoji 完全对齐 |
 | CliError — castToCliError | ❌ | ✅ | ✅ | Zig 超额实现: anyerror → CliError 转换 |
@@ -259,7 +259,7 @@ Executed in   48.15 secs    # Rust 版（冷缓存）
 
 | 特性 | Rust | Zig | 状态 | 备注 |
 |------|------|-----|------|------|
-| YAML 解析 | serde_yaml | 手写 | ✅ | 多行步骤、嵌套对象 |
+| YAML 解析 | serde_yaml | 手写 | ✅ | 键值、嵌套对象、数组、块标量 `\|`/`>`、args 属性（type/required/positional/default/choices）、`command` 别名、`timeout_seconds`、`navigate_before` |
 | 内置适配嵌入 | `build.rs` + `include_str!` | `build.zig` 代码生成 | ✅ | `src/discovery/builtin_adapters.zig` 编译时嵌入 |
 | 用户适配器加载 | `~/.autocli/adapters/` | ✅ | ✅ | `user_loader.zig`: 目录扫描 + 嵌套/扁平两种格式 |
 | 用户适配器 — list 命令 | ✅ | ✅ | ✅ | `list` 命令动态加载用户适配器并展示 |
@@ -347,13 +347,15 @@ stdin/stdout/stderr 继承: ✅
 
 | 模块 | 测试数 | 说明 |
 |------|--------|------|
-| core | ~9 | error, strategy, registry, args, command, castToCliError |
-| pipeline/fetch | 8 | URL encode, query params, per-item URL 检测 |
-| discovery | 4 | YAML 解析 |
-| browser/dom_helpers | 13 | JS 生成, XSS 转义, glob 转 regex |
-| **总计** | **~34** | |
-
-> 注: template 测试 (20) 和 download 测试 (3) 因 `renderTemplateStr` 内存管理设计问题暂未纳入 `zig build test`，但代码仍被编译验证。
+| core | 21 | error 1, strategy 2, registry 2, argdef 1, command 2, env 2, security 10, 模块聚合块 1 |
+| pipeline | 41 | template 29 + 1, fetch 7, download 3, 模块聚合块 1 |
+| output | 12 | 渲染器 |
+| discovery | 22 | YAML 解析 21（含 args 属性、块标量）+ 模块聚合块 1 |
+| browser | 14 | dom 13（JS 生成, XSS 转义, glob 转 regex）+ 模块聚合块 1 |
+| ai | 15 | ai_tests（config、URL 构造、UA） |
+| cli/i18n | 1 | 语言判定 |
+| tests | 12 | integration 5, yaml_fuzz 4, http_compat 3 |
+| **总计** | **138** | `zig build test` 全部通过，零泄漏 |
 
 ---
 
@@ -361,17 +363,17 @@ stdin/stdout/stderr 继承: ✅
 
 | 场景 | 可用性 | 说明 |
 |------|--------|------|
-| `hackernews top` | ✅ 完全可用 | 端到端通过, 含复杂 Math.min 表达式 |
+| `hackernews top` | ✅ 可用（需外网） | 公共 API + fetch/transform；参数默认值与类型转换已生效 |
 | `devto top` (公共API) | ✅ 完全可用 | 只要适配器只含 fetch+transform |
 | `github repo list` | ✅ 可用 (需 gh) | 外部 CLI 已实现 |
 | Docker/ kubectl | ✅ 可用 | passthrough 已实现 |
 | `twitter trending` (浏览器) | ⚠️ 部分可用 | Browser Bridge 基础功能就绪, 需 Daemon + Extension |
 | `bilibili hot` (浏览器) | ⚠️ 部分可用 | CDP 直接模式可用 |
 | `zhihu search` (浏览器) | ⚠️ 部分可用 | CDP 直接模式可用 |
-| `twitter download` | ⚠️ 部分可用 | download step 返回 metadata + 命令, 无实际文件写入 |
+| `twitter download` | ⚠️ 视模式而定 | `tool: yt-dlp` 走子进程，`type: article` 写文件，默认模式只返回 metadata |
 | `generate https://... --ai` | ✅ 可用 | explore + AI API 生成 YAML |
 | 自定义适配器 | ✅ 可用 | `~/.autocli/adapters/` 目录扫描 + 优先级覆盖 |
-| 管道过滤器 (join/trim等) | ✅ 可用 | 28 过滤器全部实现 |
+| 管道过滤器 (join/trim等) | ✅ 可用 | 34 个过滤器 + 8 个函数；未知过滤器名原样透传 |
 | 网络拦截 (intercept/tap) | ✅ 可用 | intercept + collect + tap 全部实现 |
 
 ---
@@ -379,7 +381,7 @@ stdin/stdout/stderr 继承: ✅
 ## 剩余工作量排序 (按用户价值)
 
 ### 高价值 (建议优先)
-1. ~~**完成 Pipe 过滤器**~~ — ✅ 已完成 (28 过滤器全部实现)
+1. ~~**完成 Pipe 过滤器**~~ — ✅ 已完成 (34 个过滤器)
 2. ~~**Fetch query params**~~ — ✅ 已完成 (URL encode + `params` key 对齐 Rust)
 3. ~~**Browser Bridge CDP**~~ — ✅ 已完成 (WebSocket + DOM Helpers + Stealth)
 4. ~~** doctor 命令**~~ — ✅ 已完成 (Chrome/Daemon/Extension/CDP/Config/External CLIs)
@@ -400,5 +402,5 @@ stdin/stdout/stderr 继承: ✅
 15. ~~**内置适配器 build-time 嵌入优化**~~ — ✅ 已完成 (build.zig generateBuiltinAdapters)
 
 ### 低价值
-16. **i18n 国际化** — ~2 天 (非核心功能)
+16. ~~**i18n 国际化**~~ — ✅ 已完成 (`src/cli/i18n.zig`，中/英/日，`LANG`/`AUTOCLI_LANG`/`OPENCLI_LANG`)
 17. ~~**per-item 并发 fetch**~~ — ✅ 已完成 (std.Thread batch=10, 独立 http.Client)

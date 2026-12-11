@@ -10,14 +10,14 @@
 |----------|--------|-------|
 | **Core** | ✅ Complete | CliCommand, IPage, CliError, Strategy, ArgDef, Registry |
 | **Pipeline** | ✅ Complete | 19 step types (7 transform/HTTP/download + 12 browser), executor, metrics, timeout, retry |
-| **Template** | ✅ Complete | Pratt parser, 16 filters, template context |
+| **Template** | ✅ Complete | Pratt parser, 34 filters, 8 functions, template context |
 | **Browser** | ✅ Complete | Daemon, DaemonPage, CdpPage, SandboxPage, BrowserBridge |
 | **Output** | ✅ Complete | table, JSON, YAML, CSV, Markdown |
 | **Discovery** | ✅ Complete | YAML parser, comptime embedding, user adapter loader |
 | **CLI** | ✅ Complete | 8 built-in commands, arg parser, signal handling |
 | **External** | ✅ Complete | External CLI detection and passthrough |
 | **AI** | ⚠️ Partial | Structure exists, explore/generate/cascade/client/config implemented |
-| **Tests** | ✅ Complete | 269 passing, zero memory leaks |
+| **Tests** | ✅ Complete | 138 tests across 12 suites, all passing, zero leaks |
 | **Extension** | ✅ Complete | CLI protocol adapter, port alignment |
 | **Docs** | ✅ Complete | architecture, pipeline, browser, adapters, cli-reference |
 
@@ -75,14 +75,20 @@
 
 | Test Suite | Tests | Status |
 |-----------|-------|--------|
-| Core unit tests | ~50 | ✅ Pass |
-| Pipeline unit tests | ~80 | ✅ Pass |
-| Template unit tests | ~60 | ✅ Pass |
-| Output unit tests | ~30 | ✅ Pass |
-| Discovery unit tests | ~20 | ✅ Pass |
-| Security unit tests | ~15 | ✅ Pass |
-| Integration tests | 4 | ✅ Pass (zero leaks) |
-| **Total** | **~269** | **✅ All pass** |
+| Core unit tests | 11 | ✅ Pass |
+| Security unit tests | 10 | ✅ Pass |
+| Pipeline unit tests | 41 (29 template, 7 fetch, 3 download, 2 aggregating blocks) | ✅ Pass |
+| Output renderer tests | 12 | ✅ Pass |
+| Discovery unit tests | 22 (21 YAML parser, 1 aggregating block) | ✅ Pass |
+| Browser unit tests | 14 (13 DOM, 1 aggregating block) | ✅ Pass |
+| AI unit tests | 15 | ✅ Pass |
+| i18n tests | 1 | ✅ Pass |
+| Integration tests | 5 | ✅ Pass (zero leaks) |
+| YAML fuzz tests | 4 | ✅ Pass |
+| HTTP compatibility tests | 3 | ✅ Pass |
+| **Total** | **138** | **✅ All pass** |
+
+The counts above are what `zig build test` executes. The `output_tests` target builds `src/output/mod.zig`, which only re-exports and has no test blocks; renderer tests live in `output_render_tests`. Every module root carries an aggregating `test` block so the unit tests in its files actually run.
 
 ### Integration Tests
 
@@ -90,6 +96,7 @@
 2. **sandbox pipeline with navigate and evaluate** — Multi-step browser pipeline
 3. **execution metrics tracks steps** — Metrics collection verification
 4. **select step after evaluate** — Transform step ownership chain
+5. **validate all adapters under adapters/** — every built-in adapter parses
 
 ---
 
@@ -123,14 +130,17 @@
 
 ## Binary Size
 
+Measured from `zig build -Doptimize=ReleaseSafe` builds, unstripped:
+
 | Platform | Size | Notes |
 |----------|------|-------|
-| aarch64-macos | ~856 KB | Primary dev platform |
-| x86_64-macos | ~856 KB | Cross-compiled |
-| x86_64-linux-musl | ~856 KB | Static binary |
-| aarch64-linux-musl | ~856 KB | Static binary |
+| aarch64-macos | 2.7 MB | Primary dev platform; 2.4 MB after `strip` |
+| x86_64-macos | 3.0 MB | Cross-compiled |
+| x86_64-windows-gnu | 3.1 MB | Plus a 7.5 MB `.pdb` |
+| aarch64-linux-musl | 12.7 MB | Static binary |
+| x86_64-linux-musl | 13.1 MB | Static binary |
 
-Compare: Rust version was ~4.7 MB. Zig version is **5.5× smaller**.
+Debug builds are larger (about 13 MB on aarch64-macos).
 
 ---
 
@@ -138,7 +148,7 @@ Compare: Rust version was ~4.7 MB. Zig version is **5.5× smaller**.
 
 | Metric | Value |
 |--------|-------|
-| Startup time | < 5ms (comptime adapter embedding, no YAML parsing) |
+| Startup time | `list` reads compile-time metadata only and returns in roughly 10–20 ms; running a command parses exactly one adapter |
 | Memory per request | Bounded by adapter data size + pipeline intermediates |
 | HTTP client | Blocking `std.http.Client` with connection reuse |
 | Template parse | Single-pass Pratt parser, no backtracking |
@@ -148,17 +158,17 @@ Compare: Rust version was ~4.7 MB. Zig version is **5.5× smaller**.
 
 ## Known Limitations
 
-1. **Builtin adapters embedded** — 345 adapters from `adapters/` directory are compiled into the binary at build time via `build.zig`. Runtime filesystem loading from `adapters/` also works as fallback.
+1. **Builtin adapters embedded** — 345 adapters from `adapters/` are compiled into the binary by `build.zig`. At run time the lookup order is user adapter (`~/.autocli/adapters/`, nested then flat), then `adapters/{site}/{command}.yaml` relative to the working directory, then the embedded copy. The embedded copy is what makes a command work outside a repository checkout.
 
 2. **Async I/O not available** — Zig 0.17 has no async/await. Per-item fetch runs up to 10 threads, each with its own `std.http.Client`, because the client is not thread-safe. Other pipeline steps stay sequential.
 
-3. **YAML parser is minimal** — Not spec-compliant. Handles the adapter subset (key-value, nested objects, arrays, multi-line strings). May fail on complex YAML features (anchors, merge keys, flow collections).
+3. **YAML parser is minimal** — Not spec-compliant. Handles the adapter subset: key-value pairs, nested objects, arrays, block scalars (`|` and `>` with chomping indicators), inline lists and block-list `columns`. Anchors, merge keys, multi-document files and flow collections beyond inline lists are not supported.
 
-4. **Template engine limitations** — No arithmetic expressions, no boolean logic (`&&`, `||`), no comparison operators in filter conditions. Filter expressions must be simple property checks or use built-in filters.
+4. **Unknown filters pass through** — An unrecognised filter name returns the value unchanged instead of failing, so a typo in a filter silently produces the unfiltered value. Filter arguments accept `| f: a, b`, `| f a b` and `| f(a)`; inside the true branch of a ternary a `:` ends the branch rather than starting filter arguments.
 
 5. **One active extension** — Several Chrome extensions can connect. The newest owns the command slot, and an older disconnect does not clear it. Commands are not fanned out to every extension.
 
-6. **Windows is compiled, not certified** — Ctrl+C uses `SetConsoleCtrlHandler`, and config paths use `USERPROFILE` plus `std.fs.path.join`. There is no Windows CI run.
+6. **Windows is compiled and CI-tested, not certified** — Ctrl+C uses `SetConsoleCtrlHandler`, and config paths use `USERPROFILE` plus `std.fs.path.join`. CI runs the test suite on `windows-latest` and cross-compiles `x86_64-windows-gnu`; behaviour beyond that is not certified.
 
 ---
 
@@ -172,7 +182,7 @@ zig build
 zig build test
 
 # Run with verbose
-AUTOCLI_VERBOSE=1 ./zig-out/bin/autocli hackernews front
+AUTOCLI_VERBOSE=1 ./zig-out/bin/autocli hackernews top
 
 # Build extension
 cd extension && npm run build

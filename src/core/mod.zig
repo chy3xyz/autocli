@@ -29,3 +29,16 @@ pub const http_util = @import("http.zig");
 pub const isSafePathComponent = @import("security.zig").isSafePathComponent;
 pub const validateFetchUrl = @import("security.zig").validateFetchUrl;
 pub const env = @import("env.zig");
+
+// Pull the unit tests of every core file into `zig build test`.
+// `security.zig` has its own suite in build.zig, so it is not repeated here.
+test {
+    _ = @import("strategy.zig");
+    _ = @import("error.zig");
+    _ = @import("command.zig");
+    _ = @import("argdef.zig");
+    _ = @import("registry.zig");
+    _ = @import("env.zig");
+    _ = @import("http.zig");
+    _ = @import("ipage.zig");
+}

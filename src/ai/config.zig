@@ -38,6 +38,8 @@ pub const LlmConfig = struct {
 const RawConfig = struct {
     llm: RawLlmConfig = .{},
     autocli_token: ?[]const u8 = null,
+    /// Spelling written by earlier builds; still accepted when reading.
+    @"autocli-token": ?[]const u8 = null,
 };
 
 const RawLlmConfig = struct {
@@ -64,17 +66,27 @@ pub fn loadConfig(gpa: std.mem.Allocator, io: std.Io, environ_map: *const std.pr
     };
     defer gpa.free(content);
 
+    return parseConfig(gpa, content);
+}
+
+/// Parse config JSON text into an owned `Config`.
+///
+/// Accepts both `autocli_token` (what `saveConfig` writes) and the legacy
+/// `autocli-token` spelling, so a token saved by an earlier build still
+/// loads. Malformed JSON yields an empty config instead of an error.
+pub fn parseConfig(gpa: std.mem.Allocator, content: []const u8) !Config {
     const parsed = json.parseFromSlice(RawConfig, gpa, content, .{ .ignore_unknown_fields = true }) catch return Config{};
     defer parsed.deinit();
 
     const raw = parsed.value;
+    const token = raw.autocli_token orelse raw.@"autocli-token";
     return Config{
         .llm = .{
             .endpoint = if (raw.llm.endpoint) |e| try gpa.dupe(u8, e) else null,
             .apikey = if (raw.llm.apikey) |k| try gpa.dupe(u8, k) else null,
             .modelname = if (raw.llm.modelname) |m| try gpa.dupe(u8, m) else null,
         },
-        .autocli_token = if (raw.autocli_token) |t| try gpa.dupe(u8, t) else null,
+        .autocli_token = if (token) |t| try gpa.dupe(u8, t) else null,
     };
 }
 
@@ -97,8 +109,8 @@ pub fn saveConfig(gpa: std.mem.Allocator, io: std.Io, environ_map: *const std.pr
 
     try buf.appendSlice(gpa, "{\n");
 
-    // autocli_token
-    try buf.appendSlice(gpa, "  \"autocli-token\": ");
+    // autocli_token — must match the key `parseConfig` reads.
+    try buf.appendSlice(gpa, "  \"autocli_token\": ");
     if (config.autocli_token) |t| {
         try buf.print(gpa, "\"{s}\"", .{t});
     } else {

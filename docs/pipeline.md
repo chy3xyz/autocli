@@ -288,32 +288,71 @@ The template engine parses `${{ expression | filter }}` syntax using a hand-writ
 
 | Type | Example | Result |
 |------|---------|--------|
-| Literal string | `"hello"` | `"hello"` |
-| Identifier | `args.q` | Variable lookup |
+| Literal | `42`, `1.5`, `'hi'`, `"hi"`, `true`, `null` | The literal value |
+| Identifier | `args`, `data`, `item`, `index` | Variable lookup; an unknown name is `null` |
 | Property access | `item.title` | Dot-path traversal |
-| Array index | `items.0` | Index access |
-| Pipe filter | `item.name \| uppercase` | Apply filter |
+| Index access | `args['video-id']`, `items.0` | Bracket or numeric index |
+| Arithmetic | `a + b`, `a - b`, `a * b`, `a / b`, `a % b` | Number |
+| Comparison | `a == b`, `a != b`, `a < b`, `a <= b`, `a > b`, `a >= b` | Bool |
+| Logic | `a && b`, `a \|\| b`, `!a` | Bool |
+| Ternary | `cond ? a : b` | `a` or `b` |
+| Function call | `Math.min(a, b)`, `default(x)`, `len(x)` | Function result |
+| Pipe filter | `item.name \| uppercase` | Filtered value |
 
-### Built-in Filters (16)
+### Filter Arguments
 
-| Filter | Usage | Description |
-|--------|-------|-------------|
-| `uppercase` | `s \| uppercase` | Uppercase string |
-| `lowercase` | `s \| lowercase` | Lowercase string |
-| `trim` | `s \| trim` | Strip whitespace |
-| `default` | `s \| default: "N/A"` | Fallback value |
-| `join` | `arr \| join: ", "` | Join array |
-| `split` | `s \| split: ","` | Split string |
-| `replace` | `s \| replace: "old", "new"` | String replace |
-| `contains` | `s \| contains: "sub"` | Boolean check |
-| `startsWith` | `s \| startsWith: "http"` | Prefix check |
-| `endsWith` | `s \| endsWith: ".json"` | Suffix check |
-| `length` | `arr \| length` | Count items |
-| `first` | `arr \| first` | First element |
-| `last` | `arr \| last` | Last element |
-| `reverse` | `arr \| reverse` | Reverse order |
-| `unique` | `arr \| unique` | Deduplicate |
-| `json` | `obj \| json` | JSON stringify |
+A filter takes arguments in any of these forms:
+
+```
+expr | filter: arg1, arg2     # colon, comma separated
+expr | filter arg1 arg2       # whitespace separated
+expr | filter(arg1)           # parenthesised
+```
+
+Inside the true branch of a ternary a `:` ends the branch and is not read as
+a filter-argument separator, so `a ? b : c` keeps working.
+
+### Built-in Filters (34)
+
+| Filter | Args | Description |
+|--------|------|-------------|
+| `upper`, `uppercase` | — | Uppercase a string |
+| `lower`, `lowercase` | — | Lowercase a string |
+| `trim` | — | Strip surrounding whitespace |
+| `truncate` | length (default 50) | Cut a string and append `...` |
+| `replace` | old, new | Replace every occurrence |
+| `slugify` | — | Lowercase alphanumerics joined by `-` |
+| `sanitize` | — | Drop HTML tags |
+| `ext` | — | File extension including the dot |
+| `basename` | — | Text after the last `/` |
+| `string`, `str` | — | Convert to string |
+| `int` | — | Convert to integer, `0` when unparsable |
+| `float` | — | Convert to float, `0.0` when unparsable |
+| `abs` | — | Absolute value |
+| `round`, `ceil`, `floor` | — | Round a float |
+| `join` | separator (default `,`) | Join an array into a string |
+| `split` | separator (default `,`) | Split a string into an array |
+| `keys` | — | Object keys as an array |
+| `first`, `last` | — | First or last array element |
+| `reverse` | — | Reverse an array or a string |
+| `unique` | — | Deduplicate an array by string form |
+| `json` | — | JSON stringify |
+| `urlencode`, `urldecode` | — | Percent-encode or decode |
+| `default` | fallback | Used when the value is null, empty or false |
+| `length` | — | String length, array length or object key count |
+| `contains` | needle | Substring check, or array membership |
+| `startsWith`, `endsWith` | affix | Prefix or suffix check |
+
+An unknown filter name passes the value through unchanged.
+
+### Functions
+
+| Function | Description |
+|----------|-------------|
+| `Math.min(a, b)`, `Math.max(a, b)` | Smaller or larger of two numbers |
+| `Math.abs(x)`, `Math.floor(x)`, `Math.ceil(x)` | Numeric helpers |
+| `default(x)` | `x`, or `null` when called without an argument |
+| `length(x)`, `len(x)` | String, array or object size |
 
 ### Template Context
 
@@ -343,7 +382,7 @@ Use `--step` flag for interactive step-by-step execution (prompts before each st
 
 ## Retry Logic
 
-Browser steps retry up to 3 times on failure (configurable via `MAX_BROWSER_ATTEMPTS`). Non-browser steps execute once. Retries are tracked in `ExecutionMetrics.browser_retries`.
+Browser steps retry up to 3 times on failure. The limit is the compile-time constant `MAX_BROWSER_ATTEMPTS` in `src/pipeline/executor.zig`; there is no environment override. Non-browser steps execute once. Retries are tracked in `ExecutionMetrics.browser_retries`.
 
 ## Timeout
 

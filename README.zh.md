@@ -1,384 +1,221 @@
-# AutoCLI
-> 原名 **opencli-rs**，自 v0.2.4 起更名为 **AutoCLI**。
+# AutoCLI（Zig 重写版）
 
-**[English](README.md) | [中文](README.zh.md) | [日本語](README.ja.md)**
+> [AutoCLI](https://github.com/nashsu/AutoCLI)（Rust）的 Zig 0.17.1 重写版 —— 用一条命令从 56 个站点获取结构化数据，仓库内置 345 个 YAML 适配器，单一可执行文件、零外部依赖。
 
-<p align="center">
-  <img src="assets/title_screen.jpg" alt="autocli" width="800" />
-</p>
+**[English](README.md) | 中文**
 
-<p align="center">
-  <a href="https://autocli.ai"><b>https://autocli.ai</b></a> — AI 驱动的配置市场 & 云端 API
-</p>
+## 这是什么
 
----
+AutoCLI 把一个网站变成一条命令行命令。每条命令都是一个声明式 YAML 适配器：认证策略、抓取并整形数据的 pipeline 步骤、输出列，以及带类型的参数。本仓库是原 Rust 实现的完整 Zig 重写。
 
-## 更新说明
+仓库内包含：
 
-### v0.3.2
-- **Chrome 扩展选择器工具** — 只需选择你需要的核心数据，可视化精准选取页面元素，构建精确的 CSS 选择器定位目标内容
-- **基于 AutoCLI.ai 的 AI 生成** — 基于你选择的数据，AI 自动扩展并发现关联字段，生成完整的数据抓取规则
-- **本地 + 云端无缝同步** — 生成的适配器自动保存到本地并同步至 AutoCLI.ai，即刻可用
+- **345 个适配器，分布在 56 个站点目录**（`adapters/`，其中 `test/` 下是 8 个测试用适配器）
+- **19 种 pipeline 步骤** —— HTTP、浏览器自动化、内存内变换、下载
+- **34 个模板过滤器 + 8 个函数**，用于 `${{ expression | filter }}` 数据整形
+- **5 种输出格式** —— table、JSON、YAML、CSV、Markdown
+- **浏览器桥接** —— 本地 daemon + Chrome 扩展，或直连 CDP
+- **外部 CLI 透传** —— `gh`、`docker`、`kubectl`、`obsidian`、`readwise`、`gws`，也可通过 `~/.autocli/external-clis.yaml` 自定义
+- **AI 辅助命令** —— `auth`、`search`、`generate`，调用 autocli.ai 接口（需要 token）
 
----
+Zig 版的特性：
 
-极速、安全的命令行工具 —— **一行命令快速获取任意网站信息**。覆盖 Bilibili、知乎、小红书、Twitter/X、Reddit、YouTube、HackerNews 等 [55+ 站点](#内置命令)，同时支持控制 Electron 桌面应用、集成本地 CLI 工具（`gh`、`docker`、`kubectl`），通过浏览器会话复用和 AI 原生发现能力驱动。
-
-基于 [OpenCLI](https://github.com/jackwener/opencli)（TypeScript）用 **纯 Rust 完整重写**。功能对等，**最高快 12 倍**，**内存省 10 倍**，**单文件 4.7MB**，零运行时依赖。
-
-**OpenClaw/Agent 的最佳搭档** —— 赋予你的 AI Agent 触达全网信息的能力，一行命令获取 55+ 站点的实时数据。
-**为 AI Agent 而生：** 在 `AGENT.md` 或 `.cursorrules` 中配置 `autocli list`，AI 即可自动发现所有可用工具。注册你的本地 CLI（`autocli register mycli`），AI 就能完美调用你的所有工具。
-
-
-## 🚀 性能对比
-
-| 指标 | 🦀 autocli (Rust) | 📦 opencli (Node.js) | 提升 |
-|------|:-----------------:|:-----------------:|:----:|
-| 💾 **内存占用 (Public 命令)** | 15 MB | 99 MB | **6.6x** |
-| 💾 **内存占用 (Browser 命令)** | 9 MB | 95 MB | **10.6x** |
-| 📏 **二进制大小** | 4.7 MB | ~50 MB (node_modules) | **10x** |
-| 🔗 **运行时依赖** | 无 | Node.js 20+ | **零依赖** |
-| ✅ **测试通过率** | 103/122 (84%) | 104/122 (85%) | 接近对等 |
-
-**⚡ 实测命令耗时对比：**
-
-| 命令 | 🦀 autocli | 📦 opencli | 加速比 |
-|------|:----------:|:-------:|:------:|
-| `bilibili hot` | **1.66s** | 20.1s | 🔥 **12x** |
-| `zhihu hot` | **1.77s** | 20.5s | 🔥 **11.6x** |
-| `xueqiu search 茅台` | **1.82s** | 9.2s | ⚡ **5x** |
-| `xiaohongshu search` | **5.1s** | 14s | ⚡ **2.7x** |
-
-> 基于 122 个命令的自动化测试（55 个站点），macOS Apple Silicon 环境。
-
-## 特性
-
-- **55 个站点、333 个命令** —— 覆盖 Bilibili、Twitter、Reddit、知乎、小红书、YouTube、Hacker News 等
-- **浏览器会话复用** —— 通过 Chrome 扩展复用已登录状态，无需管理 token
-- **声明式 YAML Pipeline** —— 用 YAML 描述数据抓取流程，零代码新增适配器
-- **AI 原生发现** —— `explore` 分析网站 API、`generate` 一键生成适配器、`cascade` 探测认证策略
-- **AI 智能生成** —— `generate --ai` 使用大模型分析任意网站，自动生成适配器，通过 [autocli.ai](https://autocli.ai) 云端共享
-- **下载媒体和文章** —— 视频下载（yt-dlp）、文章导出为 Markdown 并本地化配图
-- **外部 CLI 透传** —— 集成 GitHub CLI、Docker、Kubernetes 等工具
-- **多格式输出** —— table、JSON、YAML、CSV、Markdown
-- **单一二进制** —— 编译为 4MB 静态二进制，零运行时依赖
-
-## 安装
-> **只有一个文件，下载即可使用。** 无需 Node.js、Python 或任何运行时，放到 PATH 里就能跑。
-
-### 一键安装脚本（macOS / Linux）
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/nashsu/autocli/main/scripts/install.sh | sh
-```
-
-自动检测系统和架构，下载对应二进制，安装到 `/usr/local/bin/`。
-
-### Windows (PowerShell)
-
-```powershell
-Invoke-WebRequest -Uri "https://github.com/nashsu/autocli/releases/latest/download/autocli-x86_64-pc-windows-msvc.zip" -OutFile autocli.zip
-Expand-Archive autocli.zip -DestinationPath .
-Move-Item autocli.exe "$env:LOCALAPPDATA\Microsoft\WindowsApps\"
-```
-
-
-### 手动下载（最简单）
-
-从 [GitHub Releases](https://github.com/nashsu/autocli/releases/latest) 下载对应平台的文件：
-
-| 平台 | 文件 |
-|------|------|
-| macOS (Apple Silicon) | `autocli-aarch64-apple-darwin.tar.gz` |
-| macOS (Intel) | `autocli-x86_64-apple-darwin.tar.gz` |
-| Linux (x86_64) | `autocli-x86_64-unknown-linux-musl.tar.gz` |
-| Linux (ARM64) | `autocli-aarch64-unknown-linux-musl.tar.gz` |
-| Windows (x64) | `autocli-x86_64-pc-windows-msvc.zip` |
-
-解压后将 `autocli`（Windows 为 `autocli.exe`）放到系统 PATH 中即可。
-
-### 从源码编译
-
-```bash
-git clone https://github.com/nashsu/autocli.git
-cd autocli
-cargo build --release
-cp target/release/autocli /usr/local/bin/   # macOS / Linux
-```
-
-### 更新
-
-重新运行安装命令或下载最新版本覆盖即可。
-
-### Chrome 扩展安装（浏览器命令需要）
-
-1. 从 [GitHub Releases](https://github.com/nashsu/autocli/releases/latest) 下载 `autocli-chrome-extension.zip`
-2. 解压到任意目录
-3. 打开 Chrome，访问 `chrome://extensions`
-4. 开启右上角「开发者模式」
-5. 点击「加载已解压的扩展程序」，选择解压后的文件夹
-6. 扩展安装后会自动连接 autocli daemon
-
-> Public 模式命令（hackernews、devto、lobsters 等）无需安装扩展即可使用。
-
-## Skill 安装
-
-一键为你的 AI Agent 安装 autocli skill：
-
-```bash
-npx skills add https://github.com/nashsu/autocli-skill
-```
+- **零外部依赖** —— 只用 Zig 标准库；YAML 解析器、模板引擎、WebSocket 客户端、HTTP daemon 全部手写
+- **单一二进制** —— 无运行时依赖，无需额外安装
+- **显式内存管理** —— 每块分配都有明确归属并被释放，测试全程开启泄漏检查
+- **不使用 `@panic`** —— 失败以 `CliError` 传递，输出图标与错误码
 
 ## 快速开始
 
-```bash
-# 查看所有可用命令
-autocli --help
+### 前置条件
 
-# 查看某个站点的命令
-autocli hackernews --help
+- Zig 0.17.1 或更新版本（`zig version`）；`build.zig` 会拒绝更旧的工具链
 
-# 获取 Hacker News 热门文章（公开 API，无需浏览器）
-autocli hackernews top --limit 10
-
-# JSON 格式输出
-autocli hackernews top --limit 5 --format json
-
-# 获取 Bilibili 热门视频（需要浏览器 + Cookie）
-autocli bilibili hot --limit 20
-
-# 搜索 Twitter（需要浏览器 + 登录）
-autocli twitter search "rust lang" --limit 10
-
-# 运行诊断
-autocli doctor
-
-# 生成 Shell 补全
-autocli completion bash >> ~/.bashrc
-autocli completion zsh >> ~/.zshrc
-autocli completion fish > ~/.config/fish/completions/autocli.fish
-```
-
-## AI 命令
-
-> **由 [autocli.ai](https://autocli.ai) 提供支持** —— 获取 API Token，与社区共享适配器，让 AI 为任意网站生成适配器。
-
-### 第一步：认证
+### 构建
 
 ```bash
-autocli auth
+zig build
 ```
 
-执行后会：
-1. 自动打开浏览器到 [https://autocli.ai/get-token](https://autocli.ai/get-token)
-2. 提示你输入 Token
-3. 与服务器验证 Token 合法性
-4. 保存到 `~/.autocli/config.json`
+产物位于 `zig-out/bin/autocli`。
 
-### 第二步：通过 Chrome 浏览器插件，精准选择特定网站上你需要的数据，点击生成按钮后，AI 会自动分析并生成页面，扩展相关数据并生成适配器：
-
-<p align="center">
-  <img src="assets/chrome_extension_demo.jpg" alt="autocli" width="800" />
-</p>
-
-生成完成后，就可以使用 autocli 使用新生成的指令检索需要的数据了。
-
-<p align="center">
-  <img src="assets/autocli_use.jpg" alt="autocli" width="800" />
-</p>
-
-### 第三步：搜索已有适配器
+### 运行
 
 ```bash
-# 通过 URL 搜索
-autocli search https://www.example.com
+# 列出全部站点与命令
+./zig-out/bin/autocli list
 
-# 直接输入域名也可以（自动补全 https://）
-autocli search example.com
+# 只看一个站点
+./zig-out/bin/autocli list hackernews
+
+# 公开 API，不需要浏览器（需要外网）
+./zig-out/bin/autocli hackernews top --limit 5 --format json
+
+# 需要浏览器与登录 Cookie
+./zig-out/bin/autocli bilibili search "zig programming"
+
+# 位置参数，需要浏览器
+./zig-out/bin/autocli youtube transcript "dQw4w9WgXcQ"
+
+# 环境诊断
+./zig-out/bin/autocli doctor
 ```
 
-从 [autocli.ai](https://autocli.ai) 搜索社区共享的适配器。从交互式列表中选择后，自动下载并保存到本地，即可使用。
+公开适配器需要外网；浏览器适配器需要 daemon 与 Chrome 扩展（见下文）。`--sandbox` 会替换为模拟浏览器，适合只验证适配器的变换步骤。
 
-### 环境变量
+### 测试
 
-| 变量 | 说明 | 默认值 |
-|------|------|--------|
-| `AUTOCLI_API_BASE` | 覆盖服务器地址 | `https://www.autocli.ai` |
+```bash
+zig build test
+```
+
+12 个测试套件、138 个测试用例，带泄漏检查。`zig fmt --check src build.zig` 必须保持干净。
 
 ## 内置命令
 
-运行 `autocli --help` 查看所有可用命令。
-
-| 站点 | 命令 | 模式 |
-|------|------|------|
-| **hackernews** | `top` `new` `best` `ask` `show` `jobs` `search` `user` | Public |
-| **devto** | `top` `tag` `user` | Public |
-| **lobsters** | `hot` `newest` `active` `tag` | Public |
-| **stackoverflow** | `hot` `search` `bounties` `unanswered` | Public |
-| **steam** | `top-sellers` | Public |
-| **linux-do** | `hot` `latest` `search` `categories` `category` `topic` | Public |
-| **arxiv** | `search` `paper` | Public |
-| **wikipedia** | `search` `summary` `random` `trending` | Public |
-| **apple-podcasts** | `search` `episodes` `top` | Public |
-| **xiaoyuzhou** | `podcast` `podcast-episodes` `episode` | Public |
-| **bbc** | `news` | Public |
-| **hf** | `top` | Public |
-| **sinafinance** | `news` | Public |
-| **google** | `news` `search` `suggest` `trends` | Public / Browser |
-| **v2ex** | `hot` `latest` `topic` `node` `user` `member` `replies` `nodes` `daily` `me` `notifications` | Public / Browser |
-| **bloomberg** | `main` `markets` `economics` `industries` `tech` `politics` `businessweek` `opinions` `feeds` `news` | Public / Browser |
-| **twitter** | `trending` `bookmarks` `profile` `search` `timeline` `thread` `following` `followers` `notifications` `post` `reply` `delete` `like` `article` `follow` `unfollow` `bookmark` `unbookmark` `download` `accept` `reply-dm` `block` `unblock` `hide-reply` | Browser |
-| **bilibili** | `hot` `search` `me` `favorite` `history` `feed` `subtitle` `dynamic` `ranking` `following` `user-videos` `download` | Browser |
-| **reddit** | `hot` `frontpage` `popular` `search` `subreddit` `read` `user` `user-posts` `user-comments` `upvote` `save` `comment` `subscribe` `saved` `upvoted` | Browser |
-| **zhihu** | `hot` `search` `question` `download` | Browser |
-| **xiaohongshu** | `search` `notifications` `feed` `user` `download` `publish` `creator-notes` `creator-note-detail` `creator-notes-summary` `creator-profile` `creator-stats` | Browser |
-| **xueqiu** | `feed` `hot-stock` `hot` `search` `stock` `watchlist` `earnings-date` | Browser |
-| **weibo** | `hot` `search` | Browser |
-| **douban** | `search` `top250` `subject` `marks` `reviews` `movie-hot` `book-hot` | Browser |
-| **weread** | `shelf` `search` `book` `highlights` `notes` `notebooks` `ranking` | Browser |
-| **youtube** | `search` `video` `transcript` | Browser |
-| **medium** | `feed` `search` `user` | Browser |
-| **substack** | `feed` `search` `publication` | Browser |
-| **sinablog** | `hot` `search` `article` `user` | Browser |
-| **boss** | `search` `detail` `recommend` `joblist` `greet` `batchgreet` `send` `chatlist` `chatmsg` `invite` `mark` `exchange` `resume` `stats` | Browser |
-| **jike** | `feed` `search` `create` `like` `comment` `repost` `notifications` `post` `topic` `user` | Browser |
-| **facebook** | `feed` `profile` `search` `friends` `groups` `events` `notifications` `memories` `add-friend` `join-group` | Browser |
-| **instagram** | `explore` `profile` `search` `user` `followers` `following` `follow` `unfollow` `like` `unlike` `comment` `save` `unsave` `saved` | Browser |
-| **tiktok** | `explore` `search` `profile` `user` `following` `follow` `unfollow` `like` `unlike` `comment` `save` `unsave` `live` `notifications` `friends` | Browser |
-| **yollomi** | `generate` `video` `edit` `upload` `models` `remove-bg` `upscale` `face-swap` `restore` `try-on` `background` `object-remover` | Browser |
-| **yahoo-finance** | `quote` | Browser |
-| **barchart** | `quote` `options` `greeks` `flow` | Browser |
-| **linkedin** | `search` | Browser |
-| **reuters** | `search` | Browser |
-| **smzdm** | `search` | Browser |
-| **ctrip** | `search` | Browser |
-| **coupang** | `search` `add-to-cart` | Browser |
-| **grok** | `ask` | Browser |
-| **jimeng** | `generate` `history` | Browser |
-| **chaoxing** | `assignments` `exams` | Browser |
-| **weixin** | `download` | Browser |
-| **doubao** | `status` `new` `send` `read` `ask` | Browser |
-| **cursor** | `status` `send` `read` `new` `dump` `composer` `model` `extract-code` `ask` `screenshot` `history` `export` | Desktop |
-| **codex** | `status` `send` `read` `new` `dump` `extract-diff` `model` `ask` `screenshot` `history` `export` | Desktop |
-| **chatwise** | `status` `new` `send` `read` `ask` `model` `history` `export` `screenshot` | Desktop |
-| **chatgpt** | `status` `new` `send` `read` `ask` | Desktop |
-| **doubao-app** | `status` `new` `send` `read` `ask` `screenshot` `dump` | Desktop |
-| **notion** | `status` `search` `read` `new` `write` `sidebar` `favorites` `export` | Desktop |
-| **discord-app** | `status` `send` `read` `channels` `servers` `search` `members` | Desktop |
-| **antigravity** | `status` `send` `read` `new` `dump` `extract-code` `model` `watch` | Desktop |
-
-> **模式说明：** Public = 无需浏览器，直接调 API；Browser = 需要 Chrome + 扩展；Desktop = 需要桌面应用运行
-
-
-
-## AI 发现能力
-
-两种方式自动生成适配器：
-
-```bash
-# 🤖 AI 驱动（推荐）：大模型分析页面并生成适配器
-autocli generate https://www.example.com --goal hot --ai
-# 优先从 autocli.ai 搜索已有适配器，未找到则使用 AI 生成
-
-# 🔧 规则驱动：无需 AI 的启发式分析
-autocli generate https://www.example.com --goal hot
-
-# 探索网站 API（端点、框架、Store）
-autocli explore https://www.example.com --site mysite
-
-# 交互式模糊测试（点击按钮触发隐藏 API）
-autocli explore https://www.example.com --auto --click "评论,字幕"
-
-# 自动探测认证策略（PUBLIC → COOKIE → HEADER）
-autocli cascade https://api.example.com/hot
-```
-
-**发现能力：**
-- `.json` 后缀探测（Reddit 风格 REST 发现）
-- `__INITIAL_STATE__` 提取（Bilibili、小红书等 SSR 站点）
-- Pinia/Vuex Store 发现和 Action 映射
-- `--goal search` 自动发现搜索端点
-- 框架检测（Vue/React/Next.js/Nuxt）
-
-## 下载
-
-下载支持站点的媒体和文章：
-
-```bash
-# 下载 B 站视频（需要 yt-dlp）
-autocli bilibili download BV1xxx --output ./videos --quality 1080p
-
-# 下载知乎文章为 Markdown（含配图）
-autocli zhihu download "https://zhuanlan.zhihu.com/p/xxx" --output ./articles
-
-# 下载微信公众号文章为 Markdown（含配图）
-autocli weixin download "https://mp.weixin.qq.com/s/xxx" --output ./articles
-
-# 下载 Twitter/X 媒体（图片 + 视频）
-autocli twitter download nash_su --limit 10 --output ./twitter
-autocli twitter download --tweet-url "https://x.com/user/status/123" --output ./twitter
-```
-
-**下载特性：**
-- 视频通过 yt-dlp 下载（自动从浏览器提取 cookies，无需系统授权）
-- 文章导出为 Markdown + YAML 头信息（标题、作者、日期、来源）
-- 配图自动下载并本地化（远程 URL 替换为本地 `images/img_001.jpg`）
-- 输出结构：`output/文章标题/标题.md` + `output/文章标题/images/`
-
-## 外部 CLI 集成
-
-已集成的外部工具（透传执行）：
-
-| 工具 | 说明 |
+| 命令 | 说明 |
 |------|------|
-| `gh` | GitHub CLI |
-| `docker` | Docker CLI |
-| `kubectl` | Kubernetes CLI |
-| `obsidian` | Obsidian 笔记管理 |
-| `readwise` | Readwise 阅读管理 |
-| `gws` | Google Workspace CLI |
+| `autocli list [站点]` | 列出站点与命令；给出站点名时只列该站点 |
+| `autocli doctor` | 检查 Chrome、daemon、扩展、外部 CLI、配置文件，并抽检内置适配器 |
+| `autocli completion [--shell bash\|zsh\|fish]` | 输出 shell 补全脚本（默认 bash） |
+| `autocli help` | 用法说明，等同 `--help`；文案随 `AUTOCLI_LANG` / `LANG` 切换（zh、en、ja） |
+| `autocli auth [token]` | 显示脱敏后的 autocli.ai token，或写入 `~/.autocli/config.json` |
+| `autocli search <url>` | 按 URL 向 autocli.ai 搜索适配器（需要 token） |
+| `autocli generate <url> [goal=...]` | 让 autocli.ai 生成适配器 YAML（需要 token） |
+| `autocli read <url> [format=] [output=]` | 通过 Chrome CDP 抽取文章正文；`format` 为 `markdown`、`text`、`html`、`json` |
+| `autocli --daemon` | 在 19825 端口启动浏览器桥接 daemon |
+
+`read` 直连 Chrome，要求它以 `--remote-debugging-port=9222` 启动。
+
+### 全局选项
+
+| 选项 | 说明 |
+|------|------|
+| `--format <fmt>`、`-f` | `table`、`json`、`yaml`、`csv`、`md` |
+| `--limit <n>`、`-l` | 总是写入 `limit` 参数 |
+| `--output <file>`、`-o` | 输出到文件（仅相对路径） |
+| `--verbose` | 详细日志；也可用 `AUTOCLI_VERBOSE=1` |
+| `--sandbox` | 使用模拟浏览器，不连接真实 Chrome |
+| `--step` | 每个 pipeline 步骤执行前提示确认 |
+| `--version`、`-v` | 版本号与构建所用的 Zig 版本 |
+
+## 适配器参数
+
+适配器声明带类型的参数；CLI 在 pipeline 执行前完成绑定、校验与类型转换。
 
 ```bash
-# 透传到 GitHub CLI
-autocli gh repo list
-
-# 透传到 kubectl
-autocli kubectl get pods
+autocli bilibili search "zig programming"         # 位置参数，按声明顺序绑定
+autocli bilibili search query="zig programming"    # 具名参数
+autocli bilibili search --query="zig programming"  # 具名参数
+autocli hackernews top --limit 5                   # 全局选项，总是写入 limit
 ```
 
-## 输出格式
+- 裸值按声明顺序绑定到 `positional: true` 的参数。
+- `key=value` 与 `--key=value` 设置具名参数，重复时后者生效。
+- 值会按声明的 `type` 转换；`int`、`number`、`bool` 遇到无法解析的值会报错。
+- 缺少 `required` 参数，或取值不在 `choices` 内，会在 pipeline 开始前失败。
+- 未传入的参数回退到适配器的 `default`。
 
-通过 `--format` 全局参数切换输出格式：
+## 架构
 
-```bash
-autocli hackernews top --format table    # ASCII 表格（默认）
-autocli hackernews top --format json     # JSON
-autocli hackernews top --format yaml     # YAML
-autocli hackernews top --format csv      # CSV
-autocli hackernews top --format md       # Markdown 表格
+架构文档见 [ard.md](ard.md)，细节参考 [docs/](docs/)。
+
+```
+src/
+├── main.zig              # CLI 入口：参数解析、路由、信号处理
+├── cli/                  # 参数解析器、内置命令、i18n、外部 CLI 透传
+├── core/                 # CliCommand、ArgDef、Strategy、CliError、IPage vtable、env、HTTP 工具、安全检查
+├── pipeline/             # 执行器、步骤注册表、上下文
+│   ├── steps/            # fetch、browser（12 种步骤）、transform、download
+│   └── template/         # ${{ expression | filter }} 引擎及其测试
+├── browser/              # daemon、daemon 客户端、CDP 客户端、页面实现、沙箱、DOM 工具
+├── discovery/            # YAML 适配器解析、用户适配器、嵌入的内置适配器
+├── external/             # 外部 CLI 加载与透传
+├── output/               # table、JSON、YAML、CSV、Markdown 渲染器
+├── ai/                   # explore、synthesize、cascade、autocli.ai 客户端、配置
+└── tests/                # 集成测试、YAML 模糊测试、HTTP 兼容性测试
 ```
 
-## 认证策略
+### 关键设计决策
 
-每个命令使用不同的认证策略：
+| 决策 | 原因 |
+|------|------|
+| **vtable 接口（IPage）** | Zig 没有 trait；vtable + opaque 指针为 daemon、CDP、沙箱三种页面实现提供运行时多态 |
+| **同步 I/O + 线程** | Zig 0.17 移除了 async/await，`std.http.Client` 是阻塞式的 |
+| **构建期嵌入适配器** | `build.zig` 扫描 `adapters/` 并生成 `src/discovery/builtin_adapters.zig`，因此内置命令在任何目录都能执行且无需读文件；但被执行的适配器 YAML 仍在运行时解析 |
+| **手写 Pratt 解析器** | `${{ expression \| filter }}` 语法足够小，手写比引入依赖更轻 |
+| **`std.json.Value`** | 用标准库动态 JSON 类型替代 `serde_json::Value` |
 
-| 策略 | 说明 | 是否需要浏览器 |
-|------|------|--------------|
-| `public` | 公开 API，无需认证 | 否 |
-| `cookie` | 需要浏览器 Cookie | 是 |
-| `header` | 需要特定请求头 | 是 |
-| `intercept` | 需要拦截网络请求 | 是 |
-| `ui` | 需要 UI 交互 | 是 |
+### Pipeline 步骤（19 种）
 
-## 自定义适配器
+| 步骤 | 类别 | 说明 |
+|------|------|------|
+| `fetch` | HTTP | GET/POST，支持请求头、请求体、查询参数、Cookie 或 Header 认证 |
+| `navigate` | 浏览器 | 导航到 URL，可指定稳定等待时间 |
+| `evaluate` | 浏览器 | 在页面上下文执行 JavaScript |
+| `click` | 浏览器 | 按 CSS 选择器点击 |
+| `type` | 浏览器 | 向表单输入文本 |
+| `press` | 浏览器 | 按键 |
+| `wait` | 浏览器 | 按时间、选择器或文本等待 |
+| `snapshot` | 浏览器 | 获取页面快照 |
+| `screenshot` | 浏览器 | 截图 |
+| `scroll` | 浏览器 | 滚动页面 |
+| `intercept` | 浏览器 | 拦截网络请求 |
+| `tap` | 浏览器 | 状态管理桥接（store action） |
+| `collect` | 浏览器 | 收集被拦截或捕获的数据 |
+| `select` | 变换 | 按点路径提取数据 |
+| `map` | 变换 | 基于模板的字段映射 |
+| `filter` | 变换 | 按条件过滤 |
+| `sort` | 变换 | 按字段升序或降序排序 |
+| `limit` | 变换 | 限制结果数量 |
+| `download` | 下载 | 下载媒体与文章 |
 
-在 `~/.autocli/adapters/` 下创建 YAML 文件即可添加自定义适配器：
+### 模板表达式
+
+pipeline 中的值使用 `${{ expression | filter }}`：变量（`args.limit`、`item.title`、`index`、`data`）、属性访问、数组下标、算术、比较、逻辑、三元、函数调用与过滤器。
 
 ```yaml
-# ~/.autocli/adapters/mysite/hot.yaml
-site: mysite
-name: hot
-description: My site hot posts
+- map:
+    rank: ${{ index + 1 }}
+    title: ${{ item.title | truncate(60) }}
+    tag: ${{ item.tags | join(', ') | default('none') }}
+```
+
+过滤器（34 个）：`abs`、`basename`、`ceil`、`contains`、`default`、`endsWith`、`ext`、`first`、`float`、`floor`、`int`、`join`、`json`、`keys`、`last`、`length`、`lower`、`lowercase`、`replace`、`reverse`、`round`、`sanitize`、`slugify`、`split`、`startsWith`、`str`、`string`、`trim`、`truncate`、`unique`、`upper`、`uppercase`、`urldecode`、`urlencode`。
+
+函数（8 个）：`Math.min`、`Math.max`、`Math.abs`、`Math.floor`、`Math.ceil`、`default`、`length`、`len`。
+
+未知的过滤器名会原样透传输入值。参数写法与细节见 [docs/pipeline.md](docs/pipeline.md)。
+
+## 浏览器扩展
+
+浏览器适配器通过本地 daemon 驱动 Chrome：
+
+```
+autocli --daemon  →  127.0.0.1:19825 上的 HTTP + WebSocket  →  Chrome 扩展  →  chrome.debugger（CDP）
+```
+
+`extension/` 是 Chrome 扩展（TypeScript，保持上游原样）。构建后请把 `extension/` 目录本身作为「已解压的扩展程序」加载 —— `manifest.json` 在该目录根部，引用 `dist/background.js`：
+
+```bash
+cd extension
+npm install
+npm run build      # 生成 dist/background.js
+```
+
+设置 `AUTOCLI_CDP_ENDPOINT` 可跳过 daemon，直连 CDP。
+
+## 适配器
+
+一个适配器 YAML 定义一条命令：`site`、`name`（或别名 `command`）、`description`、`strategy`、`args`、`columns`、`pipeline`；可选键有 `domain`、`browser`、`timeout_seconds`、`navigate_before`。
+
+`adapters/hackernews/top.yaml`：
+
+```yaml
+site: hackernews
+name: top
+description: Hacker News top stories
+domain: news.ycombinator.com
 strategy: public
 browser: false
 
@@ -386,245 +223,165 @@ args:
   limit:
     type: int
     default: 20
-    description: Number of items
-
-columns: [rank, title, score]
+    description: Number of stories
 
 pipeline:
-  - fetch: https://api.mysite.com/hot
-  - select: data.posts
+  - fetch:
+      url: https://hacker-news.firebaseio.com/v0/topstories.json
+  - limit: "${{ Math.min((args.limit ? args.limit : 20) + 10, 50) }}"
   - map:
-      rank: "${{ index + 1 }}"
-      title: "${{ item.title }}"
-      score: "${{ item.score }}"
-  - limit: "${{ args.limit }}"
+      id: ${{ item }}
+  - fetch:
+      url: https://hacker-news.firebaseio.com/v0/item/${{ item.id }}.json
+  - filter: item.title && !item.deleted && !item.dead
+  - map:
+      rank: ${{ index + 1 }}
+      title: ${{ item.title }}
+      score: ${{ item.score }}
+      author: ${{ item.by }}
+      comments: ${{ item.descendants }}
+      url: ${{ item.url }}
+  - limit: ${{ args.limit }}
+
+columns: [rank, title, score, author, comments]
 ```
 
-### Pipeline 步骤
+### 查找顺序
 
-| 步骤 | 功能 | 示例 |
-|------|------|------|
-| `fetch` | HTTP 请求 | `fetch: https://api.example.com/data` |
-| `evaluate` | 浏览器中执行 JS | `evaluate: "document.title"` |
-| `navigate` | 页面导航 | `navigate: https://example.com` |
-| `click` | 点击元素 | `click: "#button"` |
-| `type` | 输入文本 | `type: { selector: "#input", text: "hello" }` |
-| `wait` | 等待 | `wait: 2000` |
-| `select` | 选取嵌套数据 | `select: data.items` |
-| `map` | 数据映射 | `map: { title: "${{ item.title }}" }` |
-| `filter` | 数据过滤 | `filter: "item.score > 10"` |
-| `sort` | 排序 | `sort: { by: score, order: desc }` |
-| `limit` | 截断 | `limit: "${{ args.limit }}"` |
-| `intercept` | 网络拦截 | `intercept: { pattern: "*/api/*" }` |
-| `tap` | 状态管理桥接 | `tap: { action: "store.fetch", url: "*/api/*" }` |
-| `download` | 下载 | `download: { type: media }` |
+命令按以下顺序解析适配器，命中即用：
 
-### 模板表达式
+1. `~/.autocli/adapters/<站点>/<命令>.yaml`
+2. `~/.autocli/adapters/<站点>_<命令>.yaml`
+3. 相对当前工作目录的 `adapters/<站点>/<命令>.yaml`
+4. 构建期嵌入二进制的那一份
 
-Pipeline 中使用 `${{ expression }}` 语法：
+因此用户适配器会覆盖内置适配器，而内置命令在仓库目录之外同样可用。
 
-```yaml
-# 变量访问
-"${{ args.limit }}"
-"${{ item.title }}"
-"${{ index + 1 }}"
+### 新增适配器
 
-# 比较和逻辑
-"${{ item.score > 10 }}"
-"${{ item.title && !item.deleted }}"
+- **不重新编译：** 把 YAML 放进 `~/.autocli/adapters/<站点>/`。
+- **随仓库分发：** 新增 `adapters/<站点>/<命令>.yaml` 后执行 `zig build`，`build.zig` 会重新生成嵌入表。
 
-# 三元表达式
-"${{ item.active ? 'yes' : 'no' }}"
-
-# 管道过滤器
-"${{ item.title | truncate(30) }}"
-"${{ item.tags | join(', ') }}"
-"${{ item.name | lower | trim }}"
-
-# 字符串插值
-"https://api.com/${{ item.id }}.json"
-
-# Fallback
-"${{ item.subtitle || 'N/A' }}"
-
-# 数学函数
-"${{ Math.min(args.limit, 50) }}"
-```
-
-**内置过滤器（16 个）：** `default`, `join`, `upper`, `lower`, `trim`, `truncate`, `replace`, `keys`, `length`, `first`, `last`, `json`, `slugify`, `sanitize`, `ext`, `basename`
+格式说明见 [docs/adapters.md](docs/adapters.md)。
 
 ## 配置
+
+| 路径 | 用途 |
+|------|------|
+| `~/.autocli/adapters/` | 用户适配器，优先级高于内置 |
+| `~/.autocli/config.json` | autocli.ai token 与可选 LLM 配置 |
+| `~/.autocli/external-clis.yaml` | 追加可透传的外部 CLI |
 
 ### 环境变量
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `OPENCLI_VERBOSE` | - | 启用详细输出 |
-| `OPENCLI_DAEMON_PORT` | `19825` | Daemon 端口 |
-| `OPENCLI_CDP_ENDPOINT` | - | CDP 直连（`ws://`、`http://host:port` 或 `host:port`），跳过 Daemon。也认 `AUTOCLI_CDP_ENDPOINT`。 |
-| `OPENCLI_BROWSER_COMMAND_TIMEOUT` | `120` | 管道超时（秒）。也认 `AUTOCLI_BROWSER_COMMAND_TIMEOUT`。 |
-| `OPENCLI_BROWSER_CONNECT_TIMEOUT` | `30` | Daemon 和扩展连接总预算（秒）。 |
-| `OPENCLI_BROWSER_EXPLORE_TIMEOUT` | `120` | `generate` 时浏览器探索预算（秒）。 |
+| `AUTOCLI_VERBOSE` | 未设置 | 详细日志；也认 `OPENCLI_VERBOSE` |
+| `AUTOCLI_DAEMON_PORT` | `19825` | daemon 端口；也认 `OPENCLI_DAEMON_PORT` |
+| `AUTOCLI_CDP_ENDPOINT` | 未设置 | 直连 CDP 端点（`ws://`、`http://host:port` 或 `host:port`），跳过 daemon；也认 `OPENCLI_CDP_ENDPOINT` |
+| `AUTOCLI_BROWSER_COMMAND_TIMEOUT` | `120` | pipeline 超时（秒）；也认 `OPENCLI_BROWSER_COMMAND_TIMEOUT` |
+| `AUTOCLI_BROWSER_CONNECT_TIMEOUT` | `30` | daemon 与扩展的连接预算（秒） |
+| `AUTOCLI_BROWSER_EXPLORE_TIMEOUT` | `120` | 浏览器探索预算（秒） |
+| `AUTOCLI_LANG` | 取自 `LANG` | 界面语言：`zh`、`en`、`ja` |
+| `AUTOCLI_API_BASE` | `https://www.autocli.ai` | `search` 与 `generate` 的接口地址，仅允许 HTTPS |
 
-### 文件路径
+## 站点与命令
 
-| 路径 | 说明 |
-|------|------|
-| `~/.autocli/adapters/` | 用户自定义适配器 |
-| `~/.autocli/plugins/` | 用户插件 |
-| `~/.autocli/external-clis.yaml` | 用户外部 CLI 注册表 |
+下表按 `adapters/` 目录统计，共 56 个站点、345 个命令。「策略」列是各适配器 YAML 中声明的 `strategy`，未声明时为 `public`。是否需要浏览器由 `browser` 标记、策略以及 pipeline 中的浏览器步骤共同决定。
 
-## 架构
+<details>
+<summary>展开查看全部 56 个站点</summary>
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                         用户 / AI Agent                         │
-│                     autocli <site> <command>                  │
-└─────────────────────┬───────────────────────────────────────────┘
-                      │
-                      ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                      CLI 层 (clap)                               │
-│  main.rs → discovery → clap 动态子命令 → execution.rs            │
-│  ┌───────────┐  ┌───────────────┐  ┌──────────────────┐        │
-│  │ 内置命令   │  │ 站点适配器命令 │  │ 外部 CLI 透传     │        │
-│  │ explore    │  │ bilibili hot  │  │ gh, docker, k8s  │        │
-│  │ doctor     │  │ twitter feed  │  │                  │        │
-│  └───────────┘  └───────┬───────┘  └──────────────────┘        │
-└─────────────────────────┼───────────────────────────────────────┘
-                          │
-                          ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                     执行引擎 (execution.rs)                      │
-│               参数校验 → 能力路由 → 超时控制                      │
-│                    ┌─────────┼─────────┐                        │
-│                    ▼         ▼         ▼                        │
-│              YAML Pipeline  Rust Func  External CLI              │
-└────────────────┬────────────────────────────────────────────────┘
-                 │
-                 ▼
-┌──────────────────────────────────────────────────────────────────┐
-│  Pipeline 引擎                        浏览器桥接                  │
-│  ┌────────────┐                      ┌─────────────────────┐    │
-│  │ fetch      │                      │ BrowserBridge       │    │
-│  │ evaluate   │  ──── IPage ────▶    │ DaemonClient (HTTP) │    │
-│  │ navigate   │                      │ CdpPage (WebSocket) │    │
-│  │ map/filter │                      └──────────┬──────────┘    │
-│  │ sort/limit │                                 │               │
-│  │ intercept  │                      Daemon (axum:19825)        │
-│  │ tap        │                        HTTP + WebSocket          │
-│  └────────────┘                                 │               │
-│                                                 ▼               │
-│  表达式引擎 (pest)                    Chrome 扩展 (CDP)          │
-│  ${{ expr | filter }}                 chrome.debugger API        │
-└──────────────────────────────────────────────────────────────────┘
-```
+| 站点 | 命令数 | 声明的策略 |
+|------|--------|------------|
+| antigravity | 9 | ui |
+| apple-podcasts | 3 | public |
+| arxiv | 2 | public |
+| barchart | 4 | cookie |
+| bbc | 1 | public |
+| bilibili | 12 | cookie |
+| bloomberg | 10 | cookie / public |
+| boss | 14 | cookie |
+| chaoxing | 2 | cookie |
+| chatgpt | 6 | public |
+| chatwise | 9 | ui |
+| codex | 11 | ui |
+| coupang | 2 | cookie |
+| ctrip | 1 | cookie |
+| cursor | 12 | ui |
+| devto | 3 | public |
+| discord-app | 7 | ui |
+| douban | 7 | cookie |
+| doubao-app | 7 | ui |
+| doubao | 5 | cookie |
+| facebook | 10 | 未声明 |
+| google | 4 | public |
+| grok | 1 | cookie |
+| hackernews | 8 | public |
+| hf | 1 | public |
+| instagram | 14 | 未声明 |
+| jike | 10 | cookie / ui |
+| jimeng | 2 | cookie |
+| linkedin | 1 | header |
+| linux-do | 6 | 未声明 |
+| lobsters | 4 | public |
+| medium | 3 | cookie |
+| notion | 8 | ui |
+| reddit | 15 | cookie |
+| reuters | 1 | cookie |
+| sinablog | 4 | cookie / public |
+| sinafinance | 1 | public |
+| smzdm | 1 | cookie |
+| stackoverflow | 4 | public |
+| steam | 1 | public |
+| substack | 3 | cookie / public |
+| test | 8 | public |
+| tiktok | 15 | 未声明 |
+| twitter | 24 | cookie / intercept |
+| v2ex | 11 | public |
+| weibo | 2 | 未声明 |
+| weixin | 1 | cookie |
+| weread | 7 | cookie / public |
+| wikipedia | 4 | public |
+| xiaohongshu | 11 | cookie / intercept |
+| xiaoyuzhou | 3 | public |
+| xueqiu | 7 | 未声明 |
+| yahoo-finance | 1 | cookie |
+| yollomi | 12 | cookie / public |
+| youtube | 6 | cookie |
+| zhihu | 4 | cookie |
 
-### Workspace 结构
+合计：345 个命令。`test` 站点是测试用适配器，不对应真实网站。
 
-```
-autocli/
-├── crates/
-│   ├── autocli-core/        # 核心数据模型：Strategy, CliCommand, Registry, IPage trait, Error
-│   ├── autocli-pipeline/    # Pipeline 引擎：pest 表达式, 执行器, 14 种步骤
-│   ├── autocli-browser/     # 浏览器桥接：Daemon, DaemonPage, CdpPage, DOM helpers
-│   ├── autocli-output/      # 输出渲染：table, json, yaml, csv, markdown
-│   ├── autocli-discovery/   # 适配器发现：YAML 解析, build.rs 编译时嵌入
-│   ├── autocli-external/    # 外部 CLI：加载, 检测, 透传执行
-│   ├── autocli-ai/          # AI 能力：explore, synthesize, cascade, generate
-│   └── autocli-cli/         # CLI 入口：clap, 执行编排, doctor, completion
-├── adapters/                   # 333 个 YAML 适配器定义
-│   ├── hackernews/
-│   ├── bilibili/
-│   ├── twitter/
-│   └── ...（55 个站点）
-└── resources/
-    └── external-clis.yaml      # 外部 CLI 注册表
-```
-
-### 相比 TypeScript 原版的改进
-
-| 改进项 | 原版 (TypeScript) | autocli (Rust) |
-|--------|-------------------|-------------------|
-| 分发方式 | Node.js + npm install (~100MB) | 单一二进制 (4.1MB) |
-| 启动速度 | 读 manifest JSON → 解析 → 注册 | 编译时嵌入，零文件 I/O |
-| 模板引擎 | JS eval (安全隐患) | pest PEG parser (类型安全) |
-| 并发 fetch | 非浏览器模式 pool=5 | FuturesUnordered, 并发度 10 |
-| 错误系统 | 单一 hint 字符串 | 结构化错误链 + 多条建议 |
-| HTTP 连接 | 每次 new fetch | reqwest 连接池复用 |
-| 内存安全 | GC | 所有权系统，零 GC 暂停 |
+</details>
 
 ## 开发
 
 ```bash
-# 构建
-cargo build
-
-# 测试（166 个测试）
-cargo test --workspace
-
-# Release 构建（启用 LTO，约 4MB）
-cargo build --release
-
-# 添加新适配器
-# 1. 在 adapters/<site>/ 下创建 YAML 文件
-# 2. 重新编译（build.rs 自动嵌入）
-cargo build
+zig build                                        # 调试版二进制
+zig build test                                   # 全部测试套件
+zig fmt --check src build.zig                     # 格式检查
+zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl
+./scripts/build-release.sh v0.1.0                 # 五个发布目标，输出到 release/
 ```
 
-## 支持的站点
+`scripts/install.sh` 会克隆仓库并从源码构建，因此需要 `git`、`curl` 与 Zig。实测 ReleaseSafe 体积从 Apple Silicon macOS 的约 2.7 MB 到 musl Linux 的约 13 MB 不等。
 
-<details>
-<summary>展开查看全部 55 个站点</summary>
+## 文档索引
 
-| 站点 | 命令数 | 策略 |
-|------|--------|------|
-| hackernews | 8 | public |
-| bilibili | 12 | cookie |
-| twitter | 24 | cookie/intercept |
-| reddit | 15 | public/cookie |
-| zhihu | 2 | cookie |
-| xiaohongshu | 11 | cookie |
-| douban | 7 | cookie |
-| weibo | 2 | cookie |
-| v2ex | 11 | public/cookie |
-| bloomberg | 10 | cookie |
-| youtube | 4 | cookie |
-| wikipedia | 4 | public |
-| google | 4 | public/cookie |
-| facebook | 10 | cookie |
-| instagram | 14 | cookie |
-| tiktok | 15 | cookie |
-| notion | 8 | ui |
-| cursor | 12 | ui |
-| chatgpt | 6 | public |
-| stackoverflow | 4 | public |
-| devto | 3 | public |
-| lobsters | 4 | public |
-| medium | 3 | cookie |
-| substack | 3 | cookie |
-| weread | 7 | cookie |
-| xueqiu | 7 | cookie |
-| boss | 14 | cookie |
-| jike | 10 | cookie |
-| 其他 27 个站点 | ... | ... |
+| 文档 | 内容 |
+|------|------|
+| [ard.md](ard.md) | 架构文档 |
+| [docs/architecture.md](docs/architecture.md) | 模块清单、设计决策、数据流 |
+| [docs/pipeline.md](docs/pipeline.md) | 步骤、表达式、过滤器、函数 |
+| [docs/adapters.md](docs/adapters.md) | 适配器 YAML 参考 |
+| [docs/cli-reference.md](docs/cli-reference.md) | 命令、选项、输出格式、退出码 |
+| [docs/browser.md](docs/browser.md) | daemon、扩展与 CDP 桥接 |
+| [docs/design/](docs/design/) | 实现状态与 Zig 架构说明 |
+| [COMPLETENESS.md](COMPLETENESS.md) | 与 Rust 原版的对照说明 |
 
-</details>
+## 致谢与许可证
 
-## Star History
+本项目重写自 [AutoCLI](https://github.com/nashsu/AutoCLI)（Rust），内置适配器大多派生自 [OpenCLI](https://github.com/jackwener/opencli)（作者 jackwener，Apache-2.0）。
 
-<a href="https://www.star-history.com/?repos=nashsu%2Fautocli&type=date&legend=top-left">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/image?repos=nashsu/autocli&type=date&theme=dark&legend=top-left" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/image?repos=nashsu/autocli&type=date&legend=top-left" />
-   <img alt="Star History Chart" src="https://api.star-history.com/image?repos=nashsu/autocli&type=date&legend=top-left" />
- </picture>
-</a>
-
-## 致谢
-
-本项目基于 [OpenCLI](https://github.com/jackwener/opencli)（作者 [jackwener](https://github.com/jackwener)）构建。感谢原始项目为本项目奠定的基础。
-
-## 许可证
-
-Apache-2.0
+本仓库以 MIT 许可发布，见 [LICENSE](LICENSE)；第三方署名见 [NOTICE](NOTICE)。
