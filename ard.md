@@ -8,8 +8,8 @@
 
 当前实现：
 
-- 61 个 Zig 文件，18,797 行（含测试与生成的适配器表）
-- 12 个测试套件、138 个测试，`zig build test` 全部通过且零泄漏
+- 66 个 Zig 文件，22,302 行（含测试与生成的适配器表）
+- 13 个测试套件、194 个测试，`zig build test` 全部通过且零泄漏
 - 345 个 YAML 适配器，分布在 56 个站点目录
 - 19 种 pipeline 步骤、34 个模板过滤器、8 个模板函数、5 种输出格式
 
@@ -72,7 +72,7 @@ src/
 ├── external/
 │   └── mod.zig        # 外部 CLI 注册表与透传执行
 ├── ai/
-│   ├── explore.zig    # 网站 API 探测（库，无 CLI 入口）
+│   ├── explore.zig    # 网站 API 探测（`autocli explore <url>`）
 │   ├── cascade.zig    # 认证策略探测（库，无 CLI 入口）
 │   ├── generate.zig   # 适配器生成（调用 autocli.ai）
 │   ├── client.zig     # autocli.ai HTTP 客户端
@@ -309,7 +309,7 @@ CLI Process
 
 ## 12. 测试策略
 
-`zig build test` 运行 12 个套件、138 个测试，零泄漏：
+`zig build test` 运行 13 个套件、194 个测试，零泄漏：
 
 | 套件 | 覆盖 |
 |------|------|
@@ -317,10 +317,11 @@ CLI Process
 | security_tests | 路径穿越、URL/SSRF 检查 |
 | pipeline_tests | 模板引擎、fetch、download |
 | output_render_tests | 五种渲染器 |
-| discovery_tests | YAML 解析（args 属性、块标量、别名、顶层键） |
+| discovery_tests | YAML 解析（args 属性、块标量、嵌套映射、锚点/别名/合并键）、adapter lint |
 | browser_tests | DOM 工具与页面辅助 |
 | ai_tests | 配置解析、URL 构造、User-Agent |
 | i18n_tests | 语言判定 |
+| cli_tests | validate / new / schema 的纯函数 |
 | integration_tests | 沙箱 pipeline、指标、全部 345 个适配器解析 |
 | yaml_fuzz_tests | YAML 解析器健壮性 |
 | http_compat_tests | 固定 Zig 版本下 std.http 的行为 |
@@ -345,8 +346,8 @@ CLI Process
 ## 14. 已知限制
 
 - 没有异步 I/O：除 per-item fetch 外，步骤顺序执行
-- YAML 解析器只覆盖适配器子集：锚点、merge key、多文档、复杂 flow 集合都不支持
+- YAML 解析器只覆盖适配器子集：多文档、复杂 flow 集合不支持（锚点、别名、merge key 已支持）
 - 未知过滤器名静默透传，写错过滤器名不会报错
 - 同一时间只有一个 Chrome 扩展持有命令槽（最新连接的生效）
 - Windows 目标可编译并在 CI 跑测试，但未做完整认证
-- `explore` 与 `cascade` 只有库实现，没有 CLI 入口；`generate` 直接把 URL 与 goal 交给 autocli.ai，不做本地浏览器探索
+- `cascade` 只有库实现，没有 CLI 入口；`generate` 直接把 URL 与 goal 交给 autocli.ai，不做本地浏览器探索

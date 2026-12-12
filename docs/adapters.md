@@ -1,5 +1,7 @@
 # Adapter Format Reference
 
+Writing one with an agent? See [agent-authoring.md](agent-authoring.md) for the edit / lint / run loop and the rules that silently break an adapter.
+
 Adapters are YAML files that define how to scrape a website. They are the core of AutoCLI's extensibility.
 
 ## File Locations
@@ -57,8 +59,50 @@ args:
 # Pipeline (required)
 pipeline:             # Ordered list of steps
   - step_name: params
-  - step_name: { param1: value1, param2: value2 }
+  - step_name:        # or an indented block of parameters
+      param1: value1
+      param2: value2
 ```
+
+## YAML Subset
+
+The adapter parser is a line-based reader, not a general YAML engine. What it
+understands:
+
+- nested mappings under a step key (`params:` followed by deeper-indented
+  `key: value` lines)
+- block lists (`- item`) and inline lists (`[a, b]`)
+- block scalars (`|`, `>`, with `-` and `+` chomping)
+- anchors (`key: &name`), aliases (`key: *name`) and the merge key
+  (`<<: *name`, `<<: [*a, *b]`)
+
+An anchor has to be declared before it is used, and an alias is a copy: every
+step owns its own nodes. A merge key adds the entries of the referenced
+mapping without overriding keys the step already sets; in a sequence of
+aliases the earlier one wins. An unknown alias, or an alias that is not the
+whole value, fails the adapter with `AdapterLoad`.
+
+```yaml
+defaults: &d
+  accept: application/json
+
+pipeline:
+  - fetch:
+      url: https://api.example.com/one
+      params: &page
+        page: 1
+        limit: 20
+  - fetch:
+      url: https://api.example.com/two
+      <<: *d
+      params: *page
+```
+
+Inside `args:` the same tokens work on property values (`type`, `default`,
+`description`, `choices` and the choice items), but an args anchor has to be a
+scalar on the same line.
+
+Not supported: flow mappings (`{a: b}`), tags and multi-document files.
 
 ## Arguments
 
@@ -260,7 +304,7 @@ pipeline:
 
 | Step | Params | Returns | Browser? |
 |------|--------|---------|----------|
-| `fetch` | URL string or `{url, method, headers, body, params}` | Response body string | No |
+| `fetch` | URL string or `{url, method, body, params, on_error}` | Response body string | No |
 | `navigate` | URL string or `{url, settleMs}` | Previous data (pass-through) | Yes |
 | `evaluate` | JS expression string | Evaluated JSON value | Yes |
 | `click` | CSS selector string | Previous data | Yes |

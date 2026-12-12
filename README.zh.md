@@ -69,20 +69,26 @@ zig build
 zig build test
 ```
 
-12 个测试套件、138 个测试用例，带泄漏检查。`zig fmt --check src build.zig` 必须保持干净。
+13 个测试套件、194 个测试用例，带泄漏检查。`zig fmt --check src build.zig` 必须保持干净。
 
 ## 内置命令
 
 | 命令 | 说明 |
 |------|------|
-| `autocli list [站点]` | 列出站点与命令；给出站点名时只列该站点 |
+| `autocli list [站点] [--json]` | 列出站点与命令；给出站点名时只列该站点，`--json` 以 JSON 输出目录 |
+| `autocli describe <站点> <命令> [--json]` | 输出该命令的参数、列、策略与一行可直接使用的用法 |
+| `autocli find <关键词>... [--json]` | 在本地适配器中按关键词搜索（离线，不需要 token） |
 | `autocli doctor` | 检查 Chrome、daemon、扩展、外部 CLI、配置文件，并抽检内置适配器 |
 | `autocli completion [--shell bash\|zsh\|fish]` | 输出 shell 补全脚本（默认 bash） |
 | `autocli help` | 用法说明，等同 `--help`；文案随 `AUTOCLI_LANG` / `LANG` 切换（zh、en、ja） |
 | `autocli auth [token]` | 显示脱敏后的 autocli.ai token，或写入 `~/.autocli/config.json` |
 | `autocli search <url>` | 按 URL 向 autocli.ai 搜索适配器（需要 token） |
 | `autocli generate <url> [goal=...]` | 让 autocli.ai 生成适配器 YAML（需要 token） |
+| `autocli explore <url>` | 用真实浏览器探测站点、汇报发现的接口；离线分析页面自身流量，无需 token |
 | `autocli read <url> [format=] [output=]` | 通过 Chrome CDP 抽取文章正文；`format` 为 `markdown`、`text`、`html`、`json` |
+| `autocli validate <路径>... [--json]` | 对适配器文件或目录做 lint 并给出行号；有错误时退出码为 1 |
+| `autocli new <站点> <命令> [--force]` | 在 `~/.autocli/adapters/<站点>/<命令>.yaml` 写入适配器骨架 |
+| `autocli schema` | 以 JSON 输出步骤与键目录 |
 | `autocli --daemon` | 在 19825 端口启动浏览器桥接 daemon |
 
 `read` 直连 Chrome，要求它以 `--remote-debugging-port=9222` 启动。
@@ -97,6 +103,9 @@ zig build test
 | `--verbose` | 详细日志；也可用 `AUTOCLI_VERBOSE=1` |
 | `--sandbox` | 使用模拟浏览器，不连接真实 Chrome |
 | `--step` | 每个 pipeline 步骤执行前提示确认 |
+| `--fields a,b,c` | 只保留这些字段，顺序照给 |
+| `--dry-run`、`--plan` | 打印渲染后的流程，不发任何请求 |
+| `--json` | 失败时在 stderr 输出一个 JSON 对象 |
 | `--version`、`-v` | 版本号与构建所用的 Zig 版本 |
 
 ## 适配器参数

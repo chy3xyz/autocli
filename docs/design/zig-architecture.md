@@ -624,12 +624,13 @@ pipeline_mod.addImport("core", core_mod);
 | `browser_tests` | `src/browser/mod.zig` | core |
 | `security_tests` | `src/core/security.zig` | — |
 | `i18n_tests` | `src/cli/i18n.zig` | — |
+| `cli_tests` | `src/cli/commands.zig` | core, ai, browser, discovery, pipeline |
 | `ai_tests` | `src/ai/ai_tests.zig` | core, browser, pipeline |
 | `integration_tests` | `src/tests/integration.zig` | core, pipeline, browser |
 | `yaml_fuzz_tests` | `src/tests/yaml_fuzz.zig` | core, discovery |
 | `http_compat_tests` | `src/tests/http_compat.zig` | core |
 
-All tests run via `zig build test`: 138 tests across 12 suites, all passing, zero memory leaks. Every module root carries an aggregating `test` block, so the unit tests in the files it imports are executed.
+All tests run via `zig build test`: 194 tests across 13 suites, all passing, zero memory leaks. Every module root carries an aggregating `test` block, so the unit tests in the files it imports are executed.
 
 ---
 

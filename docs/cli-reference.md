@@ -7,6 +7,10 @@ autocli <site> <command> [options]
 autocli <builtin> [options]
 ```
 
+Write a bare flag (`--json`, `--dry-run`, `--fields a,b`) after the subcommand, not
+before it: `autocli --json list` reads `--json` as the site name. Inside a
+command, flags may appear anywhere; `--key=value` always works.
+
 ## Built-in Commands
 
 ### `list`
@@ -16,9 +20,39 @@ List all available sites and commands.
 ```bash
 autocli list              # List all sites
 autocli list hackernews   # List commands for a site
+autocli list --json       # The same catalog as JSON: {"total":N,"sites":[{"site":…,"commands":[…]}]}
 ```
 
 Uses fast metadata path — no YAML parsing, just reads adapter names.
+
+### `describe`
+
+Print what one command takes and what it returns, so a caller does not have to
+guess an argument name or read the adapter file.
+
+```bash
+autocli describe hackernews search           # text
+autocli describe hackernews search --json    # one JSON object
+```
+
+The JSON object carries `site`, `command`, `description`, `source`
+(`user`, `repository` or `builtin`), `strategy`, `browser`, `args`
+(each with `name`, `type`, `required`, `positional`, `description`,
+`default`, `choices`), `columns` and a ready-to-paste `usage` line. The
+adapter is loaded exactly as the command runner loads it, so what is described
+is what will run. Exit code 1 when there is no such adapter.
+
+### `find`
+
+Search the local adapters — built-in and user — by keyword. Every keyword must
+match somewhere in the site, the command, the description, a column or an
+argument name or description. Offline; no token required, unlike `search`,
+which asks autocli.ai.
+
+```bash
+autocli find hacker news          # commands matching both words
+autocli find podcast --json       # [{"site":…,"command":…,"description":…}]
+```
 
 ### `doctor`
 
@@ -91,6 +125,21 @@ autocli read https://example.com/article output=article.md  # save to file
 `read` takes `format=` and `output=` as named arguments; the global `--format`
 and `--output` flags are not used by this command.
 
+### `explore`
+
+Probe a site without an adapter: open the page in a live browser, watch its
+network traffic and report the endpoints and capabilities found. Works offline
+against the page's own traffic; no autocli.ai token required. The explore
+budget is `AUTOCLI_BROWSER_EXPLORE_TIMEOUT` (default 120 seconds).
+
+```bash
+autocli explore https://example.com
+autocli explore https://example.com --format json
+```
+
+A live page is required: `explore` connects through the daemon bridge and
+falls back to the sandbox page when the bridge is unavailable.
+
 ### `generate`
 
 Ask autocli.ai to generate an adapter YAML file. Requires a token (`autocli auth <token>`); the generated YAML is printed.
@@ -98,6 +147,50 @@ Ask autocli.ai to generate an adapter YAML file. Requires a token (`autocli auth
 ```bash
 autocli generate https://example.com
 autocli generate https://example.com goal=hot
+```
+
+### `validate`
+
+Lint adapter files. Parses each file with line-numbered diagnostics and checks
+the result against the step catalog.
+
+```bash
+autocli validate adapters/hackernews/top.yaml   # one file
+autocli validate adapters                        # every *.yaml in a tree
+autocli validate adapters --json                 # machine-readable output
+```
+
+Errors: unknown step, a step object with more than one key, an object where the
+step needs a bare value, a missing `site` or `name`, an unknown alias, a
+duplicate argument, an unterminated `${{ ` template marker. Warnings: a key
+the step does not read (`fetch` ignores `headers`), an unknown top-level key
+(`timeoutSeconds`), a duplicate top-level key, an unknown `strategy` or
+argument `type`, an unknown `args` property, a column no `map` step produces,
+a default outside its `choices`, a `fetch` URL without an http(s) scheme, an
+`on_error` that is not `fail` or `skip`, an unknown template filter, and a
+template that reads an argument the adapter does not declare. Template markers are also checked for an unterminated
+string, an unbalanced bracket and an expression that stops on an operator. Exit code 1 when there is at least one error.
+`zig build validate` runs the same lint over `adapters/`, and CI runs it too.
+
+When a command fails, the error names the step it stopped at, for example
+`pipeline failed at step 3 (fetch)`.
+
+### `new`
+
+Write an adapter skeleton to `~/.autocli/adapters/<site>/<command>.yaml`.
+
+```bash
+autocli new hackernews best --force   # --force overwrites an existing file
+```
+
+### `schema`
+
+Print the step catalog as JSON: every step with its keys, ignored keys,
+whether it needs a browser and whether a bare value is accepted, plus the
+top-level adapter keys and the `args` property keys.
+
+```bash
+autocli schema
 ```
 
 ## Adapter Arguments
@@ -125,13 +218,16 @@ Rules:
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--help` | `-h` | Show help |
-| `--version` | `-v` | Show version |
+| `--version` | `-v` | Show version: `autocli <version> (zig <toolchain>)`, built from `build.zig`'s `package_version` |
 | `--format <fmt>` | `-f` | Output format: `table`, `json`, `yaml`, `csv`, `md` |
 | `--limit <n>` | `-l` | Limit number of results |
 | `--output <file>` | `-o` | Write output to file instead of stdout |
 | `--verbose` | | Enable verbose logging (or set `AUTOCLI_VERBOSE=1`) |
 | `--sandbox` | | Use mock browser (no real browser needed) |
 | `--step` | | Interactive step-by-step pipeline execution |
+| `--fields a,b,c` | | Keep only these fields, in this order; a name no row carries is an error that names a field the rows do have |
+| `--dry-run`, `--plan` | | Print the rendered pipeline (every step with its resolved parameters, and whether it runs once per item) without sending any request |
+| `--json` | | Report a failure as one JSON object on stderr: `{"error":{"code","name","message","exit"}}` |
 | `--daemon` | | Start browser bridge daemon on port 19825 |
 
 ## Daemon Mode
@@ -232,5 +328,10 @@ autocli --step bilibili hot
 | Code | Meaning |
 |------|---------|
 | 0 | Success |
-| 1 | General error (adapter not found, parse error, etc.) |
+| 1 | A reported failure: adapter not found, a bad argument, a failed step, a render error |
+| 2 | Usage error from a built-in command (a missing site or command) |
 | 130 | Interrupted by signal (SIGINT/SIGTERM) |
+
+A failure is never silent: once one has been reported the process exits non-zero,
+and with `--json` the line on stderr is one JSON object instead of a decorated
+message.

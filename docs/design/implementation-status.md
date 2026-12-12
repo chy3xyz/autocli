@@ -14,10 +14,10 @@
 | **Browser** | ✅ Complete | Daemon, DaemonPage, CdpPage, SandboxPage, BrowserBridge |
 | **Output** | ✅ Complete | table, JSON, YAML, CSV, Markdown |
 | **Discovery** | ✅ Complete | YAML parser, comptime embedding, user adapter loader |
-| **CLI** | ✅ Complete | 8 built-in commands, arg parser, signal handling |
+| **CLI** | ✅ Complete | 12 built-in commands, arg parser, signal handling |
 | **External** | ✅ Complete | External CLI detection and passthrough |
 | **AI** | ⚠️ Partial | Structure exists, explore/generate/cascade/client/config implemented |
-| **Tests** | ✅ Complete | 138 tests across 12 suites, all passing, zero leaks |
+| **Tests** | ✅ Complete | 194 tests across 13 suites, all passing, zero leaks |
 | **Extension** | ✅ Complete | CLI protocol adapter, port alignment |
 | **Docs** | ✅ Complete | architecture, pipeline, browser, adapters, cli-reference |
 
@@ -75,18 +75,19 @@
 
 | Test Suite | Tests | Status |
 |-----------|-------|--------|
-| Core unit tests | 11 | ✅ Pass |
+| Core unit tests | 17 (11 core, 6 connect probe) | ✅ Pass |
 | Security unit tests | 10 | ✅ Pass |
-| Pipeline unit tests | 41 (29 template, 7 fetch, 3 download, 2 aggregating blocks) | ✅ Pass |
+| Pipeline unit tests | 50 (33 template, 8 fetch, 2 browser, 5 download, 1 executor, 2 aggregating blocks) | ✅ Pass |
 | Output renderer tests | 12 | ✅ Pass |
-| Discovery unit tests | 22 (21 YAML parser, 1 aggregating block) | ✅ Pass |
+| Discovery unit tests | 42 (33 YAML parser, 6 lint, 2 modules, 1 aggregating block) | ✅ Pass |
 | Browser unit tests | 14 (13 DOM, 1 aggregating block) | ✅ Pass |
 | AI unit tests | 15 | ✅ Pass |
 | i18n tests | 1 | ✅ Pass |
+| CLI tests | 2 (validate / new / schema helpers) | ✅ Pass |
 | Integration tests | 5 | ✅ Pass (zero leaks) |
 | YAML fuzz tests | 4 | ✅ Pass |
 | HTTP compatibility tests | 3 | ✅ Pass |
-| **Total** | **138** | **✅ All pass** |
+| **Total** | **175** | **✅ All pass** |
 
 The counts above are what `zig build test` executes. The `output_tests` target builds `src/output/mod.zig`, which only re-exports and has no test blocks; renderer tests live in `output_render_tests`. Every module root carries an aggregating `test` block so the unit tests in its files actually run.
 
@@ -150,7 +151,7 @@ Debug builds are larger (about 13 MB on aarch64-macos).
 |--------|-------|
 | Startup time | `list` reads compile-time metadata only and returns in roughly 10–20 ms; running a command parses exactly one adapter |
 | Memory per request | Bounded by adapter data size + pipeline intermediates |
-| HTTP client | Blocking `std.http.Client` with connection reuse |
+| HTTP client | Blocking `std.http.Client` with connection reuse; connect is bounded by a probe that picks one reachable address |
 | Template parse | Single-pass Pratt parser, no backtracking |
 | Output render | Single-pass, streaming-friendly |
 
@@ -162,7 +163,7 @@ Debug builds are larger (about 13 MB on aarch64-macos).
 
 2. **Async I/O not available** — Zig 0.17 has no async/await. Per-item fetch runs up to 10 threads, each with its own `std.http.Client`, because the client is not thread-safe. Other pipeline steps stay sequential.
 
-3. **YAML parser is minimal** — Not spec-compliant. Handles the adapter subset: key-value pairs, nested objects, arrays, block scalars (`|` and `>` with chomping indicators), inline lists and block-list `columns`. Anchors, merge keys, multi-document files and flow collections beyond inline lists are not supported.
+3. **YAML parser is minimal** — Not spec-compliant. Handles the adapter subset: key-value pairs, nested objects, arrays, block scalars (`|` and `>` with chomping indicators), inline lists, block-list `columns`, top-level anchors (`&name`), aliases (`*name`) and the merge key (`<<: *name`, `<<: [*a, *b]`). Multi-document files and flow collections beyond inline lists are not supported.
 
 4. **Unknown filters pass through** — An unrecognised filter name returns the value unchanged instead of failing, so a typo in a filter silently produces the unfiltered value. Filter arguments accept `| f: a, b`, `| f a b` and `| f(a)`; inside the true branch of a ternary a `:` ends the branch rather than starting filter arguments.
 

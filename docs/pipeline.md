@@ -60,6 +60,34 @@ Four registration functions:
 
 Performs HTTP requests via `std.http.Client`.
 
+`std.http.Client`'s connect path has no timeout and cannot be given one:
+`std.Io.Threaded` panics on `ConnectOptions.timeout`, and `HostName.connect`
+waits for every resolved address before it returns. A blackholed route
+therefore blocks a fetch worker for the kernel's full connect timeout.
+Measured on macOS against `hacker-news.firebaseio.com:443`, where three of
+five resolved addresses are blackholed: `client.request` needed 75 s per
+attempt and 653 s for a retried item, while curl took 0.8 s.
+
+Before each request the fetch step probes up to eight resolved addresses with
+non-blocking connects under one shared deadline (`HTTP_CONNECT_TIMEOUT_MS`,
+30 s), then connects to the single address that answered. TLS SNI, certificate
+verification and the connection pool key stay on the real host name via
+`connectTcpOptions.proxied_host`; the `Host` header still comes from the URL.
+If no address answers inside the budget the fetch fails with `Timeout` instead
+of hanging. The other HTTP callers (AI, daemon, CDP) go through
+`core.requestWithTimeout`, which probes the same way; a loopback literal is
+returned without probing, because a local connect cannot blackhole. The
+address that answered is remembered per host for 30 seconds, and concurrent
+callers wait for the probe that is already running, so a per-item batch probes
+a host once instead of once per worker. A caller that waited for a probe which
+failed does not start its own, while a later retry still probes; a failed
+connect drops the remembered address. A watchdog shuts the socket down once the per-request deadline
+(`FETCH_DEADLINE_MS`, 60 s) passes, so a server that accepts and then stalls
+cannot park a worker either.
+
+A per-item fetch fails the whole step when one item fails. `on_error: skip`
+drops the failed items instead, so the step returns what did succeed.
+
 ```yaml
 # Simple GET
 - fetch: https://api.example.com/data
@@ -173,11 +201,16 @@ Capture a screenshot. Returns base64-encoded PNG string.
 
 #### `scroll`
 
-Auto-scroll the page to trigger lazy loading. Defaults to 3 scrolls.
+Auto-scroll the page to trigger lazy loading. Defaults to 3 scrolls with a
+300 ms delay. An object may set the count (`count` or `times`) and the delay
+in milliseconds (`delay` or `delayMs`).
 
 ```yaml
-- scroll: 5               # scroll 5 times
-- scroll                  # default: 3 scrolls, 300ms delay
+- scroll: 5                       # scroll 5 times
+- scroll                          # default: 3 scrolls, 300ms delay
+- scroll:
+    times: 3                      # count
+    delay: 2000                   # delay between scrolls, milliseconds
 ```
 
 #### `tap`
@@ -189,6 +222,10 @@ Invoke a Pinia/Vuex store action and intercept the resulting API response. Used 
     store: userStore       # Pinia store name
     action: fetchItems     # store action to call
     capture: "/api/"       # URL pattern to capture
+    select: data.items     # optional dot path into the captured response
+    timeout: 8             # optional wait for the response, seconds (default 5)
+    args:                  # optional arguments for the store action
+      - ${{ args.type }}
 ```
 
 #### `intercept`
@@ -272,12 +309,39 @@ Limits result count.
 
 #### `download`
 
-Downloads files/media from URLs.
+Four modes, chosen by the keys:
+
+- **metadata only** (default): reports `download_type`, `download_status` and
+  the URL; nothing is written.
+- **`tool: yt-dlp`**: downloads one URL with yt-dlp (`url`, `title`, `output`,
+  `quality`).
+- **`type: article`**: writes `content` (or `data.content`) to
+  `output/<title>/<filename>`.
+- **media batch**: selected by an `items` path or by a `type` the other modes
+  do not know. Every `{type, url}` item of the list is downloaded into
+  `output/<subdir>/` as `filenamePrefix-<index>.<ext>`, and the step returns
+  one row per item: `index`, `type`, `status`, `size` and `path`. `subdir`
+  (or `username`) and `filenamePrefix` are optional; an item of type
+  `video-tweet` goes through yt-dlp because a tweet page cannot be fetched
+  directly.
 
 ```yaml
+# metadata only
 - download:
     url: "${{ item.download_url }}"
-    output: "${{ item.filename }}"
+
+# one video with yt-dlp
+- download:
+    tool: yt-dlp
+    url: "${{ data.url }}"
+    output: ./downloads
+
+# a whole list of media items
+- download:
+    items: media            # dot path into the current data
+    output: ./downloads
+    subdir: "${{ args['note-id'] }}"
+    filenamePrefix: "${{ args['note-id'] }}"
 ```
 
 ## Template Expressions

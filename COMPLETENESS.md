@@ -94,7 +94,7 @@ Executed in   48.15 secs    # Rust 版（冷缓存）
 
 | 维度 | Rust | Zig |
 |------|------|-----|
-| 总代码行数 | 15,382 | 18,797（61 个文件，含测试与生成的适配器表） |
+| 总代码行数 | 15,382 | 22,302（66 个文件，含测试与生成的适配器表） |
 | 外部依赖 | 8 crates + 传递 | 0 |
 | 构建系统 | Cargo.toml + build.rs | build.zig（一个文件） |
 | 异步模型 | async/await（需 tokio） | 同步 IO + 线程池 |
@@ -196,7 +196,7 @@ Executed in   48.15 secs    # Rust 版（冷缓存）
 | 函数调用 `Math.min(a, b)` | ✅ | 命名空间支持 |
 | 管道 `expr \| filter` | ✅ | 语法解析完整 |
 
-### 内建函数 (5/5)
+### 内建函数 (8/8)
 | 函数 | 状态 | 备注 |
 |------|------|------|
 | `Math.min` | ✅ | |
@@ -204,9 +204,10 @@ Executed in   48.15 secs    # Rust 版（冷缓存）
 | `Math.abs` | ✅ | |
 | `Math.floor` | ✅ | |
 | `Math.ceil` | ✅ | |
-| `length(x)` | ✅ | |
+| `abs(x)` / `floor(x)` / `ceil(x)` | ✅ | 无命名空间别名 |
+| `length(x)` / `len(x)` | ✅ | |
 
-### Pipe 过滤器 (28 实现, 全部功能完整)
+### Pipe 过滤器 (34 实现, 全部功能完整)
 
 | 过滤器 | 状态 | 说明 |
 |--------|------|------|
@@ -220,6 +221,9 @@ Executed in   48.15 secs    # Rust 版（冷缓存）
 | `ext` | ✅ | 提取文件扩展名 |
 | `basename` | ✅ | 提取文件名 |
 | `string`/`str` | ✅ | 转字符串 |
+| `upper`/`uppercase`、`lower`/`lowercase` | ✅ | 别名 |
+| `contains` | ✅ | 子串/数组包含判定 |
+| `startsWith` / `endsWith` | ✅ | 前缀/后缀判定 |
 | `int` | ✅ | 转整数 |
 | `float` | ✅ | 转浮点数 |
 | `abs` | ✅ | 绝对值 |
@@ -239,7 +243,7 @@ Executed in   48.15 secs    # Rust 版（冷缓存）
 | `default` | ✅ | 默认值 fallback |
 | `length` | ✅ | 长度/数量 |
 
-**28 个过滤器: 全部实现且功能完整**
+**34 个过滤器: 全部实现且功能完整**（含 `upper`/`uppercase`、`lower`/`lowercase` 两组别名）
 
 ---
 
@@ -347,15 +351,16 @@ stdin/stdout/stderr 继承: ✅
 
 | 模块 | 测试数 | 说明 |
 |------|--------|------|
-| core | 21 | error 1, strategy 2, registry 2, argdef 1, command 2, env 2, security 10, 模块聚合块 1 |
-| pipeline | 41 | template 29 + 1, fetch 7, download 3, 模块聚合块 1 |
+| core | 27 | error 1, strategy 2, registry 2, argdef 1, command 2, env 2, security 10, probe 6, 模块聚合块 1 |
+| pipeline | 50 | template 33 + 1, fetch 8, browser 2, download 5, executor 1, 模块聚合块 1 |
 | output | 12 | 渲染器 |
-| discovery | 22 | YAML 解析 21（含 args 属性、块标量）+ 模块聚合块 1 |
+| discovery | 42 | YAML 解析 33（args 属性、块标量、嵌套映射、锚点/别名/合并键）、report 1、schema 1、validate 6 + 模块聚合块 1 |
 | browser | 14 | dom 13（JS 生成, XSS 转义, glob 转 regex）+ 模块聚合块 1 |
 | ai | 15 | ai_tests（config、URL 构造、UA） |
 | cli/i18n | 1 | 语言判定 |
+| cli | 2 | validate / new / schema 的纯函数 |
 | tests | 12 | integration 5, yaml_fuzz 4, http_compat 3 |
-| **总计** | **138** | `zig build test` 全部通过，零泄漏 |
+| **总计** | **175** | `zig build test` 全部通过，零泄漏 |
 
 ---
 

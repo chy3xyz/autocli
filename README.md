@@ -69,20 +69,26 @@ Public adapters need network access. Browser adapters need the daemon and the Ch
 zig build test
 ```
 
-12 test suites, 138 tests, leak-checked. `zig fmt --check src build.zig` must stay clean.
+13 test suites, 194 tests, leak-checked. `zig fmt --check src build.zig` must stay clean.
 
 ## Built-in Commands
 
 | Command | Description |
 |---------|-------------|
-| `autocli list [site]` | List sites and commands; an optional site narrows the output |
+| `autocli list [site] [--json]` | List sites and commands; an optional site narrows the output, `--json` prints the catalog as JSON |
+| `autocli describe <site> <command> [--json]` | Print one command's arguments, columns, strategy and a usage line |
+| `autocli find <keyword>... [--json]` | Search the local adapters by keyword (offline, no token) |
 | `autocli doctor` | Check Chrome, daemon, extension, external CLIs, config file and a sample of adapters |
 | `autocli completion [--shell bash\|zsh\|fish]` | Print a shell completion script (bash by default) |
 | `autocli help` | Usage summary, also `--help`; text follows `AUTOCLI_LANG` / `LANG` (zh, en, ja) |
 | `autocli auth [token]` | Show the masked autocli.ai token, or save one to `~/.autocli/config.json` |
 | `autocli search <url>` | Search autocli.ai for adapters matching a URL (token required) |
 | `autocli generate <url> [goal=...]` | Ask autocli.ai to generate adapter YAML (token required) |
+| `autocli explore <url>` | Probe a site with a live browser and report endpoints found; offline analysis of the page's own traffic, no token required |
 | `autocli read <url> [format=] [output=]` | Extract an article over Chrome CDP; `format` is `markdown`, `text`, `html` or `json` |
+| `autocli validate <path>... [--json]` | Lint adapter files or directories with line numbers; exits 1 on an error |
+| `autocli new <site> <command> [--force]` | Write an adapter skeleton to `~/.autocli/adapters/<site>/<command>.yaml` |
+| `autocli schema` | Print the step and key catalog as JSON |
 | `autocli --daemon` | Start the browser bridge daemon on port 19825 |
 
 `read` drives Chrome directly and expects it to be running with `--remote-debugging-port=9222`.
@@ -97,6 +103,9 @@ zig build test
 | `--verbose` | Verbose logging; also `AUTOCLI_VERBOSE=1` |
 | `--sandbox` | Use the mock browser instead of connecting to Chrome |
 | `--step` | Prompt before each pipeline step |
+| `--fields a,b,c` | Keep only these fields, in this order |
+| `--dry-run`, `--plan` | Print the rendered pipeline without sending any request |
+| `--json` | Report a failure as one JSON object on stderr |
 | `--version`, `-v` | Version and the Zig toolchain that built it |
 
 ## Adapter Arguments
@@ -305,6 +314,7 @@ zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl
 | [docs/architecture.md](docs/architecture.md) | Module map, design decisions, data flow |
 | [docs/pipeline.md](docs/pipeline.md) | Steps, expressions, filters, functions |
 | [docs/adapters.md](docs/adapters.md) | Adapter YAML reference |
+| [docs/agent-authoring.md](docs/agent-authoring.md) | Edit / lint / run loop for writing adapters, plus the rules that bite |
 | [docs/cli-reference.md](docs/cli-reference.md) | Commands, flags, output formats, exit codes |
 | [docs/browser.md](docs/browser.md) | Daemon, extension and CDP bridge |
 | [docs/design/](docs/design/) | Implementation status and Zig architecture notes |

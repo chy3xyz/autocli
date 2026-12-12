@@ -3,7 +3,7 @@
 ## Project Overview
 
 - **Goal**: a Zig 0.17.1 rewrite of [AutoCLI](https://github.com/nashsu/AutoCLI) (Rust), a CLI that turns websites into commands through declarative YAML adapters
-- **Current state**: implemented and building. 61 Zig files (about 18,800 lines), 138 tests in 12 suites, 345 adapters across 56 site directories
+- **Current state**: implemented and building. 69 Zig files (about 23,700 lines), 194 tests in 13 suites, 345 adapters across 56 site directories
 - **Upstream reference**: the Rust original at the URL above. There is no copy of the Rust source in this repository
 
 ## Critical Rules
@@ -74,7 +74,8 @@ AUTOCLI_API_BASE                 # autocli.ai base URL, HTTPS only
 ```bash
 zig version                                  # must be 0.17.1 or newer
 zig build                                    # debug binary in zig-out/bin/
-zig build test                               # 12 suites, leak-checked
+zig build test                               # 13 suites, leak-checked
+zig build validate                           # lint every adapter under adapters/
 zig fmt --check src build.zig                # formatting gate
 zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl
 ./scripts/build-release.sh <version>         # five release targets into release/
