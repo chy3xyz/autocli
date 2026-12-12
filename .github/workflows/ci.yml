@@ -44,6 +44,8 @@ jobs:
         run: zig build
       - name: Test
         run: zig build test
+      - name: Lint adapters
+        run: zig build validate
       - name: Build (ReleaseSafe)
         run: zig build -Doptimize=ReleaseSafe
 

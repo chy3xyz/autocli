@@ -41,8 +41,7 @@ pipeline:
 
   # Step 4: Install interceptor for Following API
   - intercept:
-      pattern: Following
-      collect: false
+      url_pattern: Following
 
   # Step 5: Click the following link (SPA navigation, preserves interceptor)
   - evaluate: |

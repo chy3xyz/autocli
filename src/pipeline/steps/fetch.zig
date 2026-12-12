@@ -2,6 +2,7 @@ const std = @import("std");
 const json = @import("std").json;
 const CliError = @import("core").CliError;
 const IPage = @import("core").IPage;
+const probe = @import("core").probe;
 const StepHandler = @import("../registry.zig").StepHandler;
 const StepRegistry = @import("../registry.zig").StepRegistry;
 const TemplateContext = @import("../template/mod.zig").TemplateContext;
@@ -126,11 +127,20 @@ const HttpMethod = enum {
 pub const FetchStepState = struct {
     allocator: std.mem.Allocator,
     client: std.http.Client,
+    /// Shared by the per-item workers so a batch probes a host once.
+    probe_cache: probe.ProbeCache = .{},
 
     pub fn deinit(self: *FetchStepState) void {
         self.client.deinit();
     }
 };
+
+/// True when the step asks for failed items to be skipped (on_error: skip).
+fn skipsItemErrors(params: json.Value) bool {
+    if (params != .object) return false;
+    const value = params.object.get("on_error") orelse return false;
+    return value == .string and std.mem.eql(u8, value.string, "skip");
+}
 
 // ---------------------------------------------------------------------------
 // Per-item URL detection
@@ -285,6 +295,7 @@ fn fetchPerItem(
     args: std.StringHashMap(json.Value),
     allocator: std.mem.Allocator,
 ) CliError!json.Value {
+    const skip_errors = skipsItemErrors(params);
     const items = data.array.items;
 
     // Sequential for single item (no overhead)
@@ -430,6 +441,8 @@ fn fetchPerItem(
                     .results = results,
                     .errors = errors,
                     .index = idx,
+                    .deadline_ms = FETCH_DEADLINE_MS,
+                    .probe_cache = &state.probe_cache,
                 }}) catch |err| {
                     clients[i].deinit();
                     return switch (err) {
@@ -441,14 +454,19 @@ fn fetchPerItem(
             }
         }
         for (cursor..cursor + n) |idx| {
-            if (errors[idx]) |err| return err;
+            if (errors[idx]) |err| {
+                if (!skip_errors) return err;
+                std.log.warn("fetch: skipping item {d}: {s}", .{ idx, @errorName(err) });
+            }
         }
         cursor += n;
     }
 
     var result_list = JsonArray.init(allocator);
     errdefer result_list.deinit();
-    for (results) |r| {
+    for (results, errors) |r, e| {
+        // A skipped item keeps its null placeholder and is left out.
+        if (skip_errors and e != null) continue;
         try result_list.append(r);
     }
     allocator.free(results);
@@ -479,7 +497,7 @@ fn extractUrl(rendered_params: json.Value) ?[]const u8 {
 // ---------------------------------------------------------------------------
 
 const HTTP_CONNECT_TIMEOUT_MS: u32 = 30_000;
-
+const FETCH_DEADLINE_MS: u64 = 60_000;
 fn doFetchWithClient(
     allocator: std.mem.Allocator,
     client: *std.http.Client,
@@ -487,18 +505,13 @@ fn doFetchWithClient(
     url: []const u8,
     extra_headers: ?[]const std.http.Header,
     body: ?[]const u8,
+    deadline_ms: u64,
+    probe_cache: ?*probe.ProbeCache,
 ) CliError!json.Value {
     const uri = std.Uri.parse(url) catch return CliError.Pipeline;
     if (!@import("core").validateFetchUrl(uri)) return CliError.Pipeline;
 
     const headers_slice: []const std.http.Header = if (extra_headers) |h| h else &.{};
-    const options: std.http.Client.RequestOptions = .{
-        .extra_headers = headers_slice,
-        .redirect_behavior = .not_allowed,
-        .headers = .{
-            .accept_encoding = .{ .override = "identity" },
-        },
-    };
 
     const http_util = @import("core").http_util;
     const retry_cfg = http_util.RetryConfig{};
@@ -513,7 +526,6 @@ fn doFetchWithClient(
     };
     defer log_state.log(client.io);
 
-    const deadline_ms: u64 = 60_000;
     const start_ts = std.Io.Timestamp.now(client.io, .real);
 
     while (true) {
@@ -522,9 +534,72 @@ fn doFetchWithClient(
             return CliError.Timeout;
         }
 
-        // 1. Create request
-        var req = @import("core").requestWithTimeout(client, method.toHttpMethod(), uri, options, HTTP_CONNECT_TIMEOUT_MS) catch |err| {
-            std.log.err("fetch HTTP err={s} url={s}", .{ @errorName(err), url });
+        // 0. Pre-flight connect probe. std.http.Client's connect path has no
+        // timeout, a blackholed route blocks the worker in __connect with no
+        // way to interrupt it, and `HostName.connect` waits for every resolved
+        // address before returning. Probe the resolved addresses ourselves with
+        // a bounded poll, then connect to the single address that answered.
+        // std.Uri.port is null for URLs without an explicit port even though
+        // the client will connect to the protocol default (https=443,
+        // http=80); fall back to that so the probe always runs.
+        const tls = std.mem.eql(u8, uri.scheme, "https") or std.mem.eql(u8, uri.scheme, "wss");
+        const port: u16 = uri.port orelse if (tls) 443 else 80;
+        var host_name_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+        const host_name = std.Io.net.HostName.fromUri(uri, &host_name_buf) catch return CliError.Pipeline;
+
+        var probe_text: [probe.probe_text_len]u8 = undefined;
+        // One probe per host: the cache lets a parallel batch share it.
+        const probed = if (probe_cache) |cache|
+            cache.resolve(client.io, host_name.bytes, port, HTTP_CONNECT_TIMEOUT_MS, &probe_text)
+        else
+            probe.probeHealthyAddress(host_name.bytes, port, HTTP_CONNECT_TIMEOUT_MS, &probe_text);
+        const ip_text = switch (probed) {
+            .address => |text| text,
+            .failure => |name| {
+                if (http_util.http_logging_enabled) {
+                    std.log.info("[http] connect probe {s}:{d} -> {s}", .{ host_name.bytes, port, name });
+                }
+                if (attempt >= retry_cfg.max_retries) return CliError.Timeout;
+                http_util.logRetry("fetch", attempt, retry_cfg.max_retries, error.Timeout);
+                http_util.backoffSleep(client.io, retry_cfg.base_delay_ms, attempt, retry_cfg.max_delay_ms);
+                attempt += 1;
+                continue;
+            },
+        };
+
+        // 1. Connect to the probed address and create the request on it. The
+        // pool key, TLS SNI and certificate check stay on the real host name
+        // through `proxied_host`; the Host header comes from `uri`.
+        if (tls) probe.ensureTlsReady(client) catch return CliError.Http;
+        const conn = client.connectTcpOptions(.{
+            .host = .{ .bytes = ip_text },
+            .port = port,
+            .protocol = if (tls) .tls else .plain,
+            .proxied_host = host_name,
+            .proxied_port = port,
+        }) catch |err| {
+            if (probe_cache) |cache| cache.invalidate(client.io, host_name.bytes, port);
+            if (http_util.http_logging_enabled) {
+                std.log.info("[http] connect {s} ({s}:{d}) -> {s}", .{ host_name.bytes, ip_text, port, @errorName(err) });
+            }
+            if (attempt >= retry_cfg.max_retries or !http_util.isRetryableHttpError(err)) return CliError.Http;
+            http_util.logRetry("fetch", attempt, retry_cfg.max_retries, err);
+            http_util.backoffSleep(client.io, retry_cfg.base_delay_ms, attempt, retry_cfg.max_delay_ms);
+            attempt += 1;
+            continue;
+        };
+        if (http_util.http_logging_enabled) {
+            std.log.info("[http] connected {s} via {s}:{d}", .{ host_name.bytes, ip_text, port });
+        }
+
+        var req = client.request(method.toHttpMethod(), uri, .{
+            .extra_headers = headers_slice,
+            .redirect_behavior = .not_allowed,
+            .headers = .{
+                .accept_encoding = .{ .override = "identity" },
+            },
+            .connection = conn,
+        }) catch |err| {
             if (attempt >= retry_cfg.max_retries or !http_util.isRetryableHttpError(err)) {
                 return switch (err) {
                     error.Timeout => CliError.Timeout,
@@ -537,6 +612,56 @@ fn doFetchWithClient(
             continue;
         };
 
+        // Watchdog for the phases after the connect. The probe already bounds
+        // the connect, but a server that accepts and then stalls would park
+        // this worker in a read syscall past the deadline. Shut the socket
+        // down from this thread so that read returns. The raw fd is used on
+        // purpose: Stream.shutdown goes through the Io, and a read parked on
+        // the same Io is not woken by it (measured live: an item returned after
+        // 95 s although the deadline is 60 s). shutdown(SHUT_RD) never closes
+        // the fd, so the worker sees EOF/ENOTCONN instead of EBADF (which
+        // std.debug turns into a panic in debug builds).
+        const done = try allocator.create(std.atomic.Value(bool));
+        done.* = std.atomic.Value(bool).init(false);
+        var watchdog: ?std.Thread = null;
+        {
+            const WatchdogCtx = struct {
+                fd: std.posix.fd_t,
+                io: std.Io,
+                deadline_ms: u64,
+                start_ts: std.Io.Timestamp,
+                done: *const std.atomic.Value(bool),
+            };
+            const wctx = WatchdogCtx{
+                .fd = req.connection.?.stream_reader.stream.socket.handle,
+                .io = client.io,
+                .deadline_ms = deadline_ms,
+                .start_ts = start_ts,
+                .done = done,
+            };
+            watchdog = std.Thread.spawn(.{}, struct {
+                fn run(c: WatchdogCtx) void {
+                    const io = c.io;
+                    while (!c.done.load(.monotonic)) {
+                        const elapsed = @divFloor(
+                            std.Io.Timestamp.now(io, .real).nanoseconds - c.start_ts.nanoseconds,
+                            std.time.ns_per_ms,
+                        );
+                        if (elapsed >= c.deadline_ms) {
+                            _ = std.c.shutdown(c.fd, std.c.SHUT.RD);
+                            return;
+                        }
+                        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(100), .real) catch return;
+                    }
+                }
+            }.run, .{wctx}) catch null;
+        }
+        defer {
+            done.store(true, .monotonic);
+            if (watchdog) |w| w.join();
+            allocator.destroy(done);
+        }
+
         // 2. Send body
         if (body) |b| {
             http_util.logBody("request", b, 512);
@@ -547,8 +672,8 @@ fn doFetchWithClient(
                 var bw = req.sendBodyUnflushed(&.{}) catch break :blk false;
                 _ = bw.writer.writeAll(b) catch break :blk false;
                 _ = bw.end() catch break :blk false;
-                if (req.connection) |conn| {
-                    _ = conn.flush() catch break :blk false;
+                if (req.connection) |req_conn| {
+                    _ = req_conn.flush() catch break :blk false;
                 } else break :blk false;
             } else {
                 req.sendBodiless() catch break :blk false;
@@ -623,7 +748,7 @@ fn doFetch(
     extra_headers: ?[]const std.http.Header,
     body: ?[]const u8,
 ) CliError!json.Value {
-    return doFetchWithClient(state.allocator, &state.client, method, url, extra_headers, body);
+    return doFetchWithClient(state.allocator, &state.client, method, url, extra_headers, body, FETCH_DEADLINE_MS, &state.probe_cache);
 }
 
 const FetchItemParams = struct {
@@ -641,10 +766,12 @@ const FetchWorkerCtx = struct {
     results: []json.Value,
     errors: []?CliError,
     index: usize,
+    deadline_ms: u64,
+    probe_cache: ?*probe.ProbeCache,
 };
 
 fn fetchWorker(ctx: FetchWorkerCtx) void {
-    const result = doFetchWithClient(ctx.allocator, ctx.client, ctx.method, ctx.url, null, ctx.body);
+    const result = doFetchWithClient(ctx.allocator, ctx.client, ctx.method, ctx.url, null, ctx.body, ctx.deadline_ms, ctx.probe_cache);
     if (result) |val| {
         ctx.results[ctx.index] = val;
     } else |err| {
@@ -765,4 +892,17 @@ test "isPerItemUrl detects item reference" {
     try std.testing.expect(isPerItemUrl("https://api.com/${{ item.slug }}"));
     try std.testing.expect(!isPerItemUrl("https://api.com/${{ args.id }}"));
     try std.testing.expect(!isPerItemUrl("https://api.com/123"));
+}
+
+test "on_error skip is read from the step parameters" {
+    var obj = try json.ObjectMap.init(std.testing.allocator, &.{}, &.{});
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "on_error", .{ .string = "skip" });
+    try std.testing.expect(skipsItemErrors(.{ .object = obj }));
+
+    var other = try json.ObjectMap.init(std.testing.allocator, &.{}, &.{});
+    defer other.deinit(std.testing.allocator);
+    try other.put(std.testing.allocator, "on_error", .{ .string = "fail" });
+    try std.testing.expect(!skipsItemErrors(.{ .object = other }));
+    try std.testing.expect(!skipsItemErrors(.null));
 }

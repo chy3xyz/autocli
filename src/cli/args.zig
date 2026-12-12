@@ -8,6 +8,8 @@ pub const CliArgs = struct {
     format: []const u8 = "table",
     limit: ?u32 = null,
     output: ?[]const u8 = null,
+    /// Comma-separated field names from --fields, kept as written.
+    fields: ?[]const u8 = null,
     version_flag: bool = false,
     verbose: bool = false,
     step: bool = false,
@@ -51,6 +53,8 @@ pub fn parseArgs(allocator: std.mem.Allocator, raw_args: [][]const u8) !CliArgs 
                     args.limit = try std.fmt.parseInt(u32, value, 10);
                 } else if (std.mem.eql(u8, key, "--output")) {
                     args.output = value;
+                } else if (std.mem.eql(u8, key, "--fields")) {
+                    args.fields = value;
                 } else if (std.mem.eql(u8, key, "--shell")) {
                     try putExtra(&args, allocator, "shell", json.Value{ .string = value });
                 } else {
@@ -74,6 +78,11 @@ pub fn parseArgs(allocator: std.mem.Allocator, raw_args: [][]const u8) !CliArgs 
         } else if (std.mem.eql(u8, arg, "--output") or std.mem.eql(u8, arg, "-o")) {
             if (i + 1 < raw_args.len) {
                 args.output = raw_args[i + 1];
+                i += 1;
+            }
+        } else if (std.mem.eql(u8, arg, "--fields")) {
+            if (i + 1 < raw_args.len) {
+                args.fields = raw_args[i + 1];
                 i += 1;
             }
         } else if (std.mem.eql(u8, arg, "--shell")) {

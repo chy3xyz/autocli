@@ -64,9 +64,12 @@ pub const BrowserBridge = struct {
 
         // Heap-allocate the client so it can outlive this function
         const client_ptr = try self.allocator.create(DaemonClient);
+        var client_freed = false;
         errdefer {
-            client_ptr.deinit();
-            self.allocator.destroy(client_ptr);
+            if (!client_freed) {
+                client_ptr.deinit();
+                self.allocator.destroy(client_ptr);
+            }
         }
         client_ptr.* = DaemonClient.init(self.allocator, self.port, self.io);
 
@@ -103,6 +106,7 @@ pub const BrowserBridge = struct {
         // Clean up client before trying fallback
         client_ptr.deinit();
         self.allocator.destroy(client_ptr);
+        client_freed = true;
 
         // Fallback: try direct CDP WebSocket connection
         const stderr2 = std.Io.File.stderr();

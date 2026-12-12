@@ -5,7 +5,10 @@
 
 set -e
 
-VERSION="${1:-dev}"
+# Default to the version embedded in build.zig.zon so a bare run stamps the
+# binary with the package version instead of "dev".
+VERSION="${1:-$(sed -n 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' build.zig.zon | head -1)}"
+[ -z "$VERSION" ] && VERSION="dev"
 OUTDIR="release"
 
 TARGETS="
@@ -26,7 +29,7 @@ for target in $TARGETS; do
     [ -z "$target" ] && continue
     info "Building ${target} ..."
 
-    zig build -Doptimize=ReleaseSafe -Dtarget="${target}" 2>&1 | tail -2
+    zig build -Doptimize=ReleaseSafe -Dtarget="${target}" -Dversion="${VERSION}" 2>&1 | tail -2
 
     DEST="${OUTDIR}/${target}"
     mkdir -p "$DEST"

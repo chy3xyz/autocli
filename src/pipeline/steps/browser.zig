@@ -7,6 +7,7 @@ const StepRegistry = @import("../registry.zig").StepRegistry;
 const TemplateContext = @import("../template/mod.zig").TemplateContext;
 const renderTemplateStr = @import("../template/mod.zig").renderTemplateStr;
 const freeJsonValue = @import("../executor.zig").freeJsonValue;
+const cloneJsonValue = @import("../executor.zig").cloneJsonValue;
 const renderTemplate = @import("../template/mod.zig").renderTemplate;
 
 /// Escape a string for safe inclusion in JS template literals (backtick strings).
@@ -736,6 +737,74 @@ const ScreenshotOptions = @import("core").ScreenshotOptions;
 // ScrollStep
 // ---------------------------------------------------------------------------
 
+/// Number carried by a step option: a number, or a string that renders to one.
+fn numericParam(allocator: std.mem.Allocator, ctx: TemplateContext, value: json.Value) ?u64 {
+    switch (value) {
+        .integer => |n| return if (n < 0) 0 else @intCast(n),
+        .float => |f| return if (f < 0) 0 else @intFromFloat(f),
+        .string => |text| {
+            const rendered = renderTemplateStr(text, ctx, allocator) catch return null;
+            defer freeJsonValue(allocator, rendered);
+            const out = switch (rendered) {
+                .string => |t| t,
+                else => return null,
+            };
+            return std.fmt.parseInt(u64, std.mem.trim(u8, out, " \t\r"), 10) catch null;
+        },
+        else => return null,
+    }
+}
+
+/// Scroll options from a bare count, or from an object with `count`/`times`
+/// and `delay`/`delayMs`.
+fn buildScrollOptions(allocator: std.mem.Allocator, ctx: TemplateContext, params: json.Value) @import("core").AutoScrollOptions {
+    var opts: @import("core").AutoScrollOptions = .{ .max_scrolls = 3, .delay_ms = 300 };
+    switch (params) {
+        .object => |obj| {
+            for ([_][]const u8{ "count", "times" }) |key| {
+                const value = obj.get(key) orelse continue;
+                if (numericParam(allocator, ctx, value)) |n| {
+                    opts.max_scrolls = @intCast(@min(n, std.math.maxInt(u32)));
+                    break;
+                }
+            }
+            for ([_][]const u8{ "delay", "delayMs" }) |key| {
+                const value = obj.get(key) orelse continue;
+                if (numericParam(allocator, ctx, value)) |n| {
+                    opts.delay_ms = n;
+                    break;
+                }
+            }
+        },
+        else => {
+            if (numericParam(allocator, ctx, params)) |n| {
+                opts.max_scrolls = @intCast(@min(n, std.math.maxInt(u32)));
+            }
+        },
+    }
+    return opts;
+}
+
+/// Borrowed lookup of a dot path such as `data.items`; a numeric segment
+/// indexes an array.
+fn pickPath(value: json.Value, path: []const u8) ?json.Value {
+    var current = value;
+    var it = std.mem.splitScalar(u8, path, '.');
+    while (it.next()) |segment| {
+        if (segment.len == 0) continue;
+        current = switch (current) {
+            .object => |obj| obj.get(segment) orelse return null,
+            .array => |arr| blk: {
+                const index = std.fmt.parseInt(usize, segment, 10) catch return null;
+                if (index >= arr.items.len) return null;
+                break :blk arr.items[index];
+            },
+            else => return null,
+        };
+    }
+    return current;
+}
+
 pub const ScrollStep = struct {
     pub fn name(_: *anyopaque) []const u8 {
         return "scroll";
@@ -743,28 +812,16 @@ pub const ScrollStep = struct {
 
     pub fn execute(
         _: *anyopaque,
-        _allocator: std.mem.Allocator,
+        allocator: std.mem.Allocator,
         _: std.Io,
         page: ?IPage,
         params: json.Value,
         data: json.Value,
-        _: std.StringHashMap(json.Value),
+        args: std.StringHashMap(json.Value),
     ) CliError!json.Value {
-        _ = _allocator;
         const pg = try requirePage(page);
 
-        const count: u32 = switch (params) {
-            .integer => |n| @as(u32, @intCast(n)),
-            .float => |f| @as(u32, @intFromFloat(f)),
-            .null => 3,
-            else => 3,
-        };
-
-        const scroll_opts = AutoScrollOptions{
-            .max_scrolls = count,
-            .delay_ms = 300,
-        };
-        try pg.autoScroll(scroll_opts);
+        try pg.autoScroll(buildScrollOptions(allocator, defaultCtx(data, args), params));
         return data;
     }
 
@@ -858,6 +915,53 @@ pub const TapStep = struct {
         else
             "";
 
+        // Optional wait for the captured response, in seconds
+        const timeout_ms: u64 = if (obj.get("timeout")) |raw|
+            (numericParam(allocator, ctx, raw) orelse 5) * 1000
+        else
+            5000;
+
+        // Optional arguments for the store action, encoded as a JSON array
+        var action_args_json: []const u8 = "[]";
+        var action_args_owned = false;
+        defer if (action_args_owned) allocator.free(action_args_json);
+        if (obj.get("args")) |raw_args| {
+            if (raw_args == .array) {
+                var rendered = std.array_list.Managed(json.Value).init(allocator);
+                defer {
+                    for (rendered.items) |item| freeJsonValue(allocator, item);
+                    rendered.deinit();
+                }
+                for (raw_args.array.items) |item| {
+                    const value = switch (item) {
+                        .string => |text| try renderTemplateStr(text, ctx, allocator),
+                        else => try cloneJsonValue(allocator, item),
+                    };
+                    try rendered.append(value);
+                }
+                var aw = std.Io.Writer.Allocating.init(allocator);
+                defer aw.deinit();
+                json.fmt(json.Value{ .array = rendered }, .{}).format(&aw.writer) catch return CliError.OutOfMemory;
+                action_args_json = try aw.toOwnedSlice();
+                action_args_owned = true;
+            }
+        }
+
+        // Optional dot path into the captured response
+        var select_path: []const u8 = "";
+        var select_owned = false;
+        defer if (select_owned) allocator.free(select_path);
+        if (obj.get("select")) |raw_select| {
+            if (raw_select == .string) {
+                const rendered_select = try renderTemplateStr(raw_select.string, ctx, allocator);
+                defer freeJsonValue(allocator, rendered_select);
+                if (rendered_select == .string) {
+                    select_path = try allocator.dupe(u8, rendered_select.string);
+                    select_owned = true;
+                }
+            }
+        }
+
         // Build the tap JS with escaped strings
         const esc_pattern = try escapeJsStringDouble(allocator, capture_pattern_raw);
         defer allocator.free(esc_pattern);
@@ -898,9 +1002,9 @@ pub const TapStep = struct {
             \\    if (typeof store["{s}"] !== 'function') {{
             \\      return {{ error: 'Action not found on store' }};
             \\    }}
-            \\    await store["{s}"]();
+            \\    await store["{s}"](...{s});
             \\    // Wait for capture
-            \\    const timeoutPromise = new Promise(r => setTimeout(r, 5000));
+            \\    const timeoutPromise = new Promise(r => setTimeout(r, {d}));
             \\    await Promise.race([capturePromise, timeoutPromise]);
             \\  }} finally {{
             \\    window.fetch = origFetch;
@@ -909,7 +1013,7 @@ pub const TapStep = struct {
             \\  if (!captured) return {{ error: 'No response captured for: ' + capturePattern }};
             \\  return captured;
             \\}})()
-        , .{ esc_pattern, esc_store, esc_store, esc_action, esc_action });
+        , .{ esc_pattern, esc_store, esc_store, esc_action, esc_action, action_args_json, timeout_ms });
         defer allocator.free(js);
 
         const result = try pg.evaluate(js);
@@ -923,6 +1027,19 @@ pub const TapStep = struct {
                     return CliError.Pipeline;
                 }
             }
+        }
+
+        if (select_path.len != 0) {
+            const picked = pickPath(result, select_path) orelse {
+                freeJsonValue(allocator, result);
+                return CliError.Pipeline;
+            };
+            const cloned = cloneJsonValue(allocator, picked) catch {
+                freeJsonValue(allocator, result);
+                return CliError.OutOfMemory;
+            };
+            freeJsonValue(allocator, result);
+            return cloned;
         }
 
         return result;
@@ -1096,4 +1213,60 @@ pub fn registerBrowserSteps(registry: *StepRegistry) !void {
     try registry.register(TapStep.handler());
     try registry.register(InterceptStep.handler());
     try registry.register(CollectStep.handler());
+}
+
+test "scroll options accept a bare count, an object and defaults" {
+    const gpa = std.testing.allocator;
+    var args = std.StringHashMap(json.Value).init(gpa);
+    defer args.deinit();
+    const ctx = TemplateContext{ .args = args, .data = .null, .item = .null, .index = 0 };
+
+    const bare = buildScrollOptions(gpa, ctx, .{ .integer = 5 });
+    try std.testing.expectEqual(@as(u32, 5), bare.max_scrolls.?);
+    try std.testing.expectEqual(@as(u64, 300), bare.delay_ms.?);
+
+    var obj = try json.ObjectMap.init(gpa, &[_][]const u8{}, &[_]json.Value{});
+    defer obj.deinit(gpa);
+    try obj.put(gpa, "times", .{ .integer = 2 });
+    try obj.put(gpa, "delay", .{ .integer = 1500 });
+    const from_object = buildScrollOptions(gpa, ctx, .{ .object = obj });
+    try std.testing.expectEqual(@as(u32, 2), from_object.max_scrolls.?);
+    try std.testing.expectEqual(@as(u64, 1500), from_object.delay_ms.?);
+
+    var alt = try json.ObjectMap.init(gpa, &[_][]const u8{}, &[_]json.Value{});
+    defer alt.deinit(gpa);
+    try alt.put(gpa, "count", .{ .integer = 4 });
+    try alt.put(gpa, "delayMs", .{ .integer = 800 });
+    const from_alt = buildScrollOptions(gpa, ctx, .{ .object = alt });
+    try std.testing.expectEqual(@as(u32, 4), from_alt.max_scrolls.?);
+    try std.testing.expectEqual(@as(u64, 800), from_alt.delay_ms.?);
+
+    const defaulted = buildScrollOptions(gpa, ctx, .null);
+    try std.testing.expectEqual(@as(u32, 3), defaulted.max_scrolls.?);
+    try std.testing.expectEqual(@as(u64, 300), defaulted.delay_ms.?);
+
+    try std.testing.expectEqual(@as(u64, 7), numericParam(gpa, ctx, .{ .string = "7" }).?);
+    try std.testing.expect(numericParam(gpa, ctx, .{ .string = "abc" }) == null);
+}
+
+test "pickPath walks objects and array indices" {
+    const gpa = std.testing.allocator;
+
+    var arr = std.array_list.Managed(json.Value).init(gpa);
+    try arr.append(.{ .integer = 10 });
+    try arr.append(.{ .integer = 20 });
+
+    var inner = try json.ObjectMap.init(gpa, &[_][]const u8{}, &[_]json.Value{});
+    try inner.put(gpa, try gpa.dupe(u8, "items"), .{ .array = arr });
+
+    var root = try json.ObjectMap.init(gpa, &[_][]const u8{}, &[_]json.Value{});
+    try root.put(gpa, try gpa.dupe(u8, "data"), .{ .object = inner });
+
+    const value = json.Value{ .object = root };
+    defer freeJsonValue(gpa, value);
+
+    try std.testing.expectEqual(@as(i64, 10), pickPath(value, "data.items.0").?.integer);
+    try std.testing.expectEqual(@as(i64, 20), pickPath(value, "data.items.1").?.integer);
+    try std.testing.expect(pickPath(value, "data.missing") == null);
+    try std.testing.expect(pickPath(value, "data.items.5") == null);
 }

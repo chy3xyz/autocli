@@ -75,6 +75,12 @@ pub const DownloadStep = struct {
             return try executeArticle(io, gpa, obj, ctx, data);
         }
 
+        // Media batch: an explicit items path, or a type the other modes do
+        // not know (for example twitter-media).
+        if (obj.get("items") != null or !std.mem.eql(u8, download_type, "media")) {
+            return try executeMediaBatch(io, gpa, obj, ctx, data);
+        }
+
         // Default: metadata-only
         const url_rendered = getRenderedStr(gpa, obj, ctx, "url");
         defer if (url_rendered != null) gpa.free(url_rendered.?);
@@ -462,6 +468,263 @@ fn formatSize(bytes: usize, gpa: std.mem.Allocator) ![]const u8 {
 }
 
 // ---------------------------------------------------------------------------
+// Media batch mode
+// ---------------------------------------------------------------------------
+
+const DOWNLOAD_CONNECT_TIMEOUT_MS: u64 = 30_000;
+
+/// Borrowed lookup of a dot path such as media or data.items.0.
+fn pickPath(value: json.Value, path: []const u8) ?json.Value {
+    var current = value;
+    var it = std.mem.splitScalar(u8, path, '.');
+    while (it.next()) |segment| {
+        if (segment.len == 0) continue;
+        current = switch (current) {
+            .object => |obj| obj.get(segment) orelse return null,
+            .array => |arr| blk: {
+                const index = std.fmt.parseInt(usize, segment, 10) catch return null;
+                if (index >= arr.items.len) return null;
+                break :blk arr.items[index];
+            },
+            else => return null,
+        };
+    }
+    return current;
+}
+
+/// Extension of the last path segment of a URL, without the dot; empty when
+/// there is none or it does not look like an extension.
+fn urlExtension(url: []const u8) []const u8 {
+    const no_fragment = if (std.mem.indexOfScalar(u8, url, '#')) |i| url[0..i] else url;
+    const no_query = if (std.mem.indexOfScalar(u8, no_fragment, '?')) |i| no_fragment[0..i] else no_fragment;
+    const last_slash = std.mem.lastIndexOfScalar(u8, no_query, '/') orelse return "";
+    const name = no_query[last_slash + 1 ..];
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return "";
+    const ext = name[dot + 1 ..];
+    if (ext.len == 0 or ext.len > 5) return "";
+    for (ext) |c| {
+        if (!std.ascii.isAlphanumeric(c)) return "";
+    }
+    return ext;
+}
+
+/// File name for one item: prefix-index.ext, or index.ext without a prefix.
+fn mediaFileName(
+    gpa: std.mem.Allocator,
+    prefix: []const u8,
+    index: usize,
+    ext: []const u8,
+) ![]const u8 {
+    const dot = if (ext.len == 0) "" else ".";
+    if (prefix.len == 0) {
+        return std.fmt.allocPrint(gpa, "{d}{s}{s}", .{ index, dot, ext });
+    }
+    return std.fmt.allocPrint(gpa, "{s}-{d}{s}{s}", .{ prefix, index, dot, ext });
+}
+
+fn mediaRow(
+    gpa: std.mem.Allocator,
+    index: usize,
+    item_type: []const u8,
+    status: []const u8,
+    size: []const u8,
+    path: ?[]const u8,
+) CliError!json.ObjectMap {
+    var row = json.ObjectMap.empty;
+    errdefer freeJsonValue(gpa, .{ .object = row });
+    try putOwned(gpa, &row, "index", .{ .integer = @intCast(index) });
+    try putStr(gpa, &row, "type", item_type);
+    try putStr(gpa, &row, "status", status);
+    try putStr(gpa, &row, "size", size);
+    if (path) |p| try putStr(gpa, &row, "path", p);
+    return row;
+}
+
+/// GET uri on a connection the connect probe already validated, so a
+/// blackholed route cannot park a download either. Mirrors the fetch step.
+fn openProbedGet(client: *std.http.Client, uri: std.Uri) CliError!std.http.Client.Request {
+    const probe = @import("core").probe;
+    const tls = std.mem.eql(u8, uri.scheme, "https") or std.mem.eql(u8, uri.scheme, "wss");
+    const port: u16 = uri.port orelse if (tls) 443 else 80;
+
+    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const host_name = std.Io.net.HostName.fromUri(uri, &host_buf) catch return CliError.Pipeline;
+
+    var probe_text: [probe.probe_text_len]u8 = undefined;
+    const ip_text = switch (probe.probeHealthyAddress(host_name.bytes, port, DOWNLOAD_CONNECT_TIMEOUT_MS, &probe_text)) {
+        .address => |text| text,
+        .failure => return CliError.Timeout,
+    };
+
+    if (tls) probe.ensureTlsReady(client) catch return CliError.Http;
+    const conn = client.connectTcpOptions(.{
+        .host = .{ .bytes = ip_text },
+        .port = port,
+        .protocol = if (tls) .tls else .plain,
+        .proxied_host = host_name,
+        .proxied_port = port,
+    }) catch return CliError.Http;
+
+    // Identity encoding: the bytes are written to disk as they arrive.
+    return client.request(.GET, uri, .{
+        .connection = conn,
+        .headers = .{ .accept_encoding = .{ .override = "identity" } },
+    }) catch CliError.Http;
+}
+
+/// Download url into path and return the number of bytes written.
+fn downloadItem(io: std.Io, client: *std.http.Client, url: []const u8, path: []const u8) CliError!usize {
+    const uri = std.Uri.parse(url) catch return CliError.Pipeline;
+    if (!@import("core").validateFetchUrl(uri)) return CliError.Pipeline;
+
+    var req = try openProbedGet(client, uri);
+    defer req.deinit();
+
+    req.sendBodiless() catch return CliError.Http;
+
+    var redirect_buffer: [8192]u8 = undefined;
+    var response = req.receiveHead(&redirect_buffer) catch return CliError.Http;
+    const status = @backingInt(response.head.status);
+    if (status < 200 or status >= 300) return CliError.Http;
+
+    var transfer_buffer: [64 * 1024]u8 = undefined;
+    const reader = response.reader(&transfer_buffer);
+
+    const file = std.Io.Dir.cwd().createFile(io, path, .{}) catch return CliError.Io;
+    defer file.close(io);
+
+    var file_buffer: [64 * 1024]u8 = undefined;
+    var writer = file.writerStreaming(io, &file_buffer);
+    const written = reader.streamRemaining(&writer.interface) catch return CliError.Io;
+    writer.interface.flush() catch return CliError.Io;
+    return written;
+}
+
+/// Download every item of a list into output/subdir and return one row per
+/// item: index, type, status, size and the path when the file was written.
+fn executeMediaBatch(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    obj: json.ObjectMap,
+    ctx: TemplateContext,
+    data: json.Value,
+) CliError!json.Value {
+    const output_raw = getRenderedStr(gpa, obj, ctx, "output") orelse try gpa.dupe(u8, "./downloads");
+    defer gpa.free(output_raw);
+    const output_dir = if (isSafeOutputDir(output_raw)) output_raw else "./downloads";
+
+    const subdir_raw = getRenderedStr(gpa, obj, ctx, "subdir") orelse getRenderedStr(gpa, obj, ctx, "username");
+    defer if (subdir_raw) |s| gpa.free(s);
+
+    const target_dir = if (subdir_raw) |s| blk: {
+        const safe = try sanitizeFileName(gpa, s);
+        defer gpa.free(safe);
+        break :blk try std.fmt.allocPrint(gpa, "{s}/{s}", .{ output_dir, safe });
+    } else try gpa.dupe(u8, output_dir);
+    defer gpa.free(target_dir);
+
+    const prefix_raw = getRenderedStr(gpa, obj, ctx, "filenamePrefix");
+    defer if (prefix_raw) |p| gpa.free(p);
+    const prefix = if (prefix_raw) |p| try sanitizeFileName(gpa, p) else try gpa.dupe(u8, "");
+    defer gpa.free(prefix);
+
+    const items_value: json.Value = blk: {
+        if (getRenderedStr(gpa, obj, ctx, "items")) |path| {
+            defer gpa.free(path);
+            break :blk pickPath(data, path) orelse .null;
+        }
+        break :blk switch (data) {
+            .array => data,
+            .object => |o| o.get("items") orelse .null,
+            else => .null,
+        };
+    };
+
+    var rows = std.array_list.Managed(json.Value).init(gpa);
+    errdefer {
+        for (rows.items) |row| freeJsonValue(gpa, row);
+        rows.deinit();
+    }
+
+    if (items_value != .array) {
+        const row = try mediaRow(gpa, 0, "-", "failed", "no items to download", null);
+        rows.append(.{ .object = row }) catch |err| {
+            freeJsonValue(gpa, .{ .object = row });
+            return err;
+        };
+        return .{ .array = rows };
+    }
+
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+
+    for (items_value.array.items, 0..) |item, index| {
+        const url = switch (item) {
+            .object => |o| switch (o.get("url") orelse .null) {
+                .string => |s| s,
+                else => "",
+            },
+            .string => |s| s,
+            else => "",
+        };
+        const item_type = switch (item) {
+            .object => |o| switch (o.get("type") orelse .null) {
+                .string => |s| s,
+                else => "",
+            },
+            else => "",
+        };
+        const row_type = if (item_type.len == 0) "media" else item_type;
+
+        var row: json.ObjectMap = undefined;
+        if (url.len == 0) {
+            row = try mediaRow(gpa, index, row_type, "failed", "item has no url", null);
+        } else if (std.mem.eql(u8, item_type, "video-tweet")) {
+            // A tweet page cannot be fetched directly; yt-dlp handles it.
+            var item_obj = json.ObjectMap.empty;
+            defer freeJsonValue(gpa, .{ .object = item_obj });
+            try putStr(gpa, &item_obj, "url", url);
+            try putStr(gpa, &item_obj, "title", if (prefix.len == 0) "video" else prefix);
+            try putStr(gpa, &item_obj, "output", target_dir);
+            const ytdlp = try executeYtDlp(io, gpa, item_obj, ctx, .null);
+            defer freeJsonValue(gpa, ytdlp);
+            const status_text = if (ytdlp.object.get("status")) |v| switch (v) {
+                .string => |s| s,
+                else => "failed",
+            } else "failed";
+            const size_text = if (ytdlp.object.get("size")) |v| switch (v) {
+                .string => |s| s,
+                else => "-",
+            } else "-";
+            row = try mediaRow(gpa, index, row_type, status_text, size_text, null);
+        } else {
+            const file_name = try mediaFileName(gpa, prefix, index, urlExtension(url));
+            defer gpa.free(file_name);
+            const path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ target_dir, file_name });
+            defer gpa.free(path);
+
+            // Created lazily, so a batch that fails before the first file
+            // does not leave a directory behind.
+            std.Io.Dir.cwd().createDirPath(io, target_dir) catch return CliError.Io;
+
+            if (downloadItem(io, &client, url, path)) |written| {
+                const size_text = try formatSize(written, gpa);
+                defer gpa.free(size_text);
+                row = try mediaRow(gpa, index, row_type, "ok", size_text, path);
+            } else |err| {
+                row = try mediaRow(gpa, index, row_type, "failed", @errorName(err), null);
+            }
+        }
+
+        rows.append(.{ .object = row }) catch |err| {
+            freeJsonValue(gpa, .{ .object = row });
+            return err;
+        };
+    }
+
+    return .{ .array = rows };
+}
+// ---------------------------------------------------------------------------
 // Registration
 // ---------------------------------------------------------------------------
 
@@ -536,4 +799,52 @@ fn freeJsonValue(allocator: std.mem.Allocator, val: json.Value) void {
         },
         else => {},
     }
+}
+
+test "media batch helpers build names and resolve items" {
+    const gpa = std.testing.allocator;
+
+    try std.testing.expectEqualStrings("jpg", urlExtension("https://cdn.example.com/a/b/photo.jpg?x=1"));
+    try std.testing.expectEqualStrings("mp4", urlExtension("https://example.com/v/clip.mp4#t=1"));
+    try std.testing.expectEqualStrings("", urlExtension("https://example.com/stream"));
+
+    const with_prefix = try mediaFileName(gpa, "note-1", 2, "jpg");
+    defer gpa.free(with_prefix);
+    try std.testing.expectEqualStrings("note-1-2.jpg", with_prefix);
+
+    const without_prefix = try mediaFileName(gpa, "", 0, "");
+    defer gpa.free(without_prefix);
+    try std.testing.expectEqualStrings("0", without_prefix);
+
+    var arr = std.array_list.Managed(json.Value).init(gpa);
+    try arr.append(.{ .integer = 1 });
+    var root = try json.ObjectMap.init(gpa, &[_][]const u8{}, &[_]json.Value{});
+    try root.put(gpa, try gpa.dupe(u8, "media"), .{ .array = arr });
+    const value = json.Value{ .object = root };
+    defer freeJsonValue(gpa, value);
+
+    try std.testing.expect(pickPath(value, "media") != null);
+    try std.testing.expect(pickPath(value, "missing") == null);
+}
+
+test "media batch reports a failed row per unusable item" {
+    const gpa = std.testing.allocator;
+    const args = std.StringHashMap(json.Value).init(gpa);
+
+    var params = json.ObjectMap.empty;
+    defer params.deinit(gpa);
+    try params.put(gpa, "items", .{ .string = "" });
+
+    var data = std.array_list.Managed(json.Value).init(gpa);
+    defer data.deinit();
+    try data.append(.{ .integer = 1 });
+
+    const result = try DownloadStep.execute(undefined, gpa, std.testing.io, null, .{ .object = params }, .{ .array = data }, args);
+    defer freeJsonValue(gpa, result);
+
+    try std.testing.expect(result == .array);
+    try std.testing.expectEqual(@as(usize, 1), result.array.items.len);
+    const row = result.array.items[0].object;
+    try std.testing.expectEqualStrings("failed", row.get("status").?.string);
+    try std.testing.expectEqualStrings("item has no url", row.get("size").?.string);
 }

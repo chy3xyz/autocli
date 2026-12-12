@@ -6,7 +6,7 @@ description: Send a message to recent DM conversations
 domain: x.com
 strategy: cookie
 browser: true
-timeoutSeconds: 600
+timeout_seconds: 600
 
 args:
   text:

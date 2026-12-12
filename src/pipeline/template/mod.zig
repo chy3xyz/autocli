@@ -327,6 +327,23 @@ const Parser = struct {
         return expr;
     }
 
+    /// Parse a whole expression inside brackets: a `(` group, a `[` index or a
+    /// function argument. Inside brackets a `:` and a `|` belong to the inner
+    /// expression, so the outer ternary-branch and filter-argument flags are
+    /// cleared for the duration. A group may hold a ternary, which is why this
+    /// parses at the lowest precedence: `(a ? b : c) + 10` is one expression.
+    fn parseGroup(self: *Parser) ParseError!Expr {
+        const saved_branch = self.in_ternary_branch;
+        const saved_arg = self.in_filter_arg;
+        self.in_ternary_branch = false;
+        self.in_filter_arg = false;
+        defer {
+            self.in_ternary_branch = saved_branch;
+            self.in_filter_arg = saved_arg;
+        }
+        return try self.parseTernary();
+    }
+
     fn parseOr(self: *Parser) ParseError!Expr {
         var left = try self.parseAnd();
         while (self.current == .PipePipe) {
@@ -468,7 +485,7 @@ const Parser = struct {
             }
             if (self.current == .LBracket) {
                 try self.advance();
-                const index = try self.parseOr();
+                const index = try self.parseGroup();
                 if (self.current == .RBracket) {
                     try self.advance();
                     const base_ptr = try self.lexer.allocator.create(Expr);
@@ -485,14 +502,19 @@ const Parser = struct {
             if (self.current == .LParen) {
                 try self.advance();
                 var args = std.ArrayList(*const Expr).empty;
-                while (self.current != .RParen and self.current != .Eof and self.current != .QMark and self.current != .Colon) {
+                // An argument may be a whole ternary (`f(a ? b : c)`), so each one
+                // is parsed as a group. The loop ends on `)` or at end of input,
+                // and a token that cannot start another argument ends it too, so a
+                // malformed call cannot spin here.
+                while (self.current != .RParen and self.current != .Eof) {
                     const arg_ptr = try self.lexer.allocator.create(Expr);
-                    arg_ptr.* = try self.parseOr();
+                    arg_ptr.* = try self.parseGroup();
                     try args.append(self.lexer.allocator, arg_ptr);
                     if (self.current == .Comma) {
                         try self.advance();
+                        continue;
                     }
-                    if (self.current == .Eof) break;
+                    if (self.current != .RParen and self.current != .Eof) break;
                 }
                 if (self.current == .RParen) {
                     try self.advance();
@@ -622,7 +644,7 @@ const Parser = struct {
             },
             .LParen => {
                 try self.advance();
-                const expr = try self.parseOr();
+                const expr = try self.parseGroup();
                 if (self.current == .RParen) {
                     try self.advance();
                 }
@@ -1628,6 +1650,348 @@ pub fn renderTemplate(template_json: json.Value, ctx: TemplateContext, allocator
         },
         else => template_json,
     };
+}
+
+/// Parse every template marker of `template` without evaluating it.
+///
+/// Reports an unterminated marker and anything the lexer rejects, so a typo
+/// can be caught by `autocli validate` before a command runs. The engine is
+/// lenient about a missing operand (`1 +`), which therefore still parses.
+/// Filter names `applyFilter` implements. An unknown filter passes its input
+/// through unchanged, so `autocli validate` warns about a name that is not in
+/// this list.
+pub const known_filters = [_][]const u8{
+    "abs",
+    "basename",
+    "ceil",
+    "contains",
+    "default",
+    "endsWith",
+    "ext",
+    "first",
+    "float",
+    "floor",
+    "int",
+    "join",
+    "json",
+    "keys",
+    "last",
+    "length",
+    "lower",
+    "lowercase",
+    "replace",
+    "reverse",
+    "round",
+    "sanitize",
+    "slugify",
+    "split",
+    "startsWith",
+    "str",
+    "string",
+    "trim",
+    "truncate",
+    "unique",
+    "upper",
+    "uppercase",
+    "urldecode",
+    "urlencode",
+};
+
+pub fn isKnownFilter(name: []const u8) bool {
+    for (known_filters) |known| {
+        if (std.mem.eql(u8, known, name)) return true;
+    }
+    return false;
+}
+
+fn findUnknownFilterIn(expr: Expr, allocator: std.mem.Allocator) ?[]const u8 {
+    switch (expr) {
+        .Pipe => |pipe| {
+            if (!isKnownFilter(pipe.filter)) return allocator.dupe(u8, pipe.filter) catch null;
+            if (findUnknownFilterIn(pipe.expr.*, allocator)) |found| return found;
+            for (pipe.args) |arg| {
+                if (findUnknownFilterIn(arg.*, allocator)) |found| return found;
+            }
+            return null;
+        },
+        .DotAccess => |access| return findUnknownFilterIn(access.base.*, allocator),
+        .BracketAccess => |access| return findUnknownFilterIn(access.base.*, allocator) orelse findUnknownFilterIn(access.index.*, allocator),
+        .FuncCall => |call| {
+            for (call.args) |arg| {
+                if (findUnknownFilterIn(arg.*, allocator)) |found| return found;
+            }
+            return null;
+        },
+        .UnaryNot => |inner| return findUnknownFilterIn(inner.*, allocator),
+        .BinOp => |op| return findUnknownFilterIn(op.left.*, allocator) orelse findUnknownFilterIn(op.right.*, allocator),
+        .Ternary => |ternary| return findUnknownFilterIn(ternary.condition.*, allocator) orelse
+            findUnknownFilterIn(ternary.if_true.*, allocator) orelse
+            findUnknownFilterIn(ternary.if_false.*, allocator),
+        else => return null,
+    }
+}
+
+/// First filter in `template` that `applyFilter` does not implement, or null.
+/// The returned slice is owned by the caller.
+/// True when the expression reads the `item` variable: `item`, `item.id`,
+/// `Math.min(item.a, 1)`. A field that happens to be named `item` (`args.item`),
+/// an identifier that merely starts with it (`item_id`, `items`) and the word
+/// inside a string literal do not count. The plan uses this to decide which
+/// steps run once per item of the previous step.
+fn exprReferencesItem(expr: Expr) bool {
+    switch (expr) {
+        .Ident => |name| return std.mem.eql(u8, name, "item"),
+        .DotAccess => |access| return exprReferencesItem(access.base.*),
+        .BracketAccess => |access| return exprReferencesItem(access.base.*) or exprReferencesItem(access.index.*),
+        .UnaryNot => |operand| return exprReferencesItem(operand.*),
+        .BinOp => |bin| return exprReferencesItem(bin.left.*) or exprReferencesItem(bin.right.*),
+        .Ternary => |ternary| return exprReferencesItem(ternary.condition.*) or
+            exprReferencesItem(ternary.if_true.*) or
+            exprReferencesItem(ternary.if_false.*),
+        .FuncCall => |call| {
+            for (call.args) |arg| {
+                if (exprReferencesItem(arg.*)) return true;
+            }
+            return false;
+        },
+        .Pipe => |pipe| {
+            if (exprReferencesItem(pipe.expr.*)) return true;
+            for (pipe.args) |arg| {
+                if (exprReferencesItem(arg.*)) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
+/// True when any marker in `text` reads the `item` variable. An expression that
+/// does not parse counts as no reference: rendering reports the syntax error.
+/// True when the whole text parses as one expression that reads the item
+/// variable. This is the form a `filter` step uses, where the value is an
+/// expression without markers: `item.title && !item.deleted`.
+pub fn expressionReferencesItem(text: []const u8, allocator: std.mem.Allocator) bool {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const arena_alloc = arena.allocator();
+
+    const lexer = arena_alloc.create(Lexer) catch return false;
+    lexer.* = Lexer{ .input = text, .pos = 0, .allocator = arena_alloc };
+    const parser = arena_alloc.create(Parser) catch return false;
+    parser.* = Parser{ .lexer = lexer, .current = .Eof };
+    const expr = parser.parse() catch return false;
+    return exprReferencesItem(expr);
+}
+
+test "expressionReferencesItem reads a bare expression, not a URL" {
+    const gpa = std.testing.allocator;
+
+    try std.testing.expect(expressionReferencesItem("item.title && !item.deleted", gpa));
+    try std.testing.expect(expressionReferencesItem("item", gpa));
+    try std.testing.expect(!expressionReferencesItem("args.limit > 1", gpa));
+    try std.testing.expect(!expressionReferencesItem("https://example.com/item/1", gpa));
+    try std.testing.expect(!expressionReferencesItem("title", gpa));
+}
+
+pub fn referencesItem(text: []const u8, allocator: std.mem.Allocator) bool {
+    const markers = findTemplateMarkers(text, allocator) catch return false;
+    defer {
+        for (markers) |m| allocator.free(m.expr);
+        allocator.free(markers);
+    }
+    // No marker at all: the value may be a bare expression, as a filter step
+    // writes it.
+    if (markers.len == 0) return expressionReferencesItem(text, allocator);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const arena_alloc = arena.allocator();
+
+    for (markers) |m| {
+        const lexer = arena_alloc.create(Lexer) catch return false;
+        lexer.* = Lexer{ .input = m.expr, .pos = 0, .allocator = arena_alloc };
+        const parser = arena_alloc.create(Parser) catch return false;
+        parser.* = Parser{ .lexer = lexer, .current = .Eof };
+        const expr = parser.parse() catch continue;
+        if (exprReferencesItem(expr)) return true;
+    }
+    return false;
+}
+
+test "referencesItem reads the item variable, not a field or a lookalike" {
+    const gpa = std.testing.allocator;
+
+    try std.testing.expect(referencesItem("${{ item }}", gpa));
+    try std.testing.expect(referencesItem("${{ item.id }}", gpa));
+    try std.testing.expect(referencesItem("${{ item.a + 1 }}", gpa));
+    try std.testing.expect(referencesItem("${{ Math.min(item.a, 1) }}", gpa));
+    try std.testing.expect(referencesItem("${{ args.x ? item.y : 0 }}", gpa));
+    try std.testing.expect(referencesItem("https://x/y/${{ item.id }}.json", gpa));
+
+    // Lookalikes and fields called item are not the variable.
+    try std.testing.expect(!referencesItem("${{ args.item }}", gpa));
+    try std.testing.expect(!referencesItem("${{ item_id }}", gpa));
+    try std.testing.expect(!referencesItem("${{ items }}", gpa));
+    try std.testing.expect(!referencesItem("${{ 'item' }}", gpa));
+    try std.testing.expect(!referencesItem("https://example.com/item/1", gpa));
+    try std.testing.expect(!referencesItem("${{ args.limit }}", gpa));
+}
+
+pub fn findUnknownFilter(template: []const u8, allocator: std.mem.Allocator) ?[]const u8 {
+    const markers = findTemplateMarkers(template, allocator) catch return null;
+    defer {
+        for (markers) |m| allocator.free(m.expr);
+        allocator.free(markers);
+    }
+    if (markers.len == 0) return null;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const arena_alloc = arena.allocator();
+
+    for (markers) |m| {
+        const lexer = arena_alloc.create(Lexer) catch return null;
+        lexer.* = Lexer{ .input = m.expr, .pos = 0, .allocator = arena_alloc };
+        const parser = arena_alloc.create(Parser) catch return null;
+        parser.* = Parser{ .lexer = lexer, .current = .Eof };
+        const expr = parser.parse() catch continue;
+        if (findUnknownFilterIn(expr, allocator)) |found| return found;
+    }
+    return null;
+}
+
+test "the filter list matches what applyFilter implements" {
+    // Drift guard in both directions: every listed name is compared in
+    // applyFilter, and every name compared there is listed.
+    const src = @embedFile("mod.zig");
+    const start = std.mem.indexOf(u8, src, "fn applyFilter(") orelse return error.TestUnexpectedResult;
+    const end = std.mem.indexOfPos(u8, src, start, "\n}\n") orelse src.len;
+    const body = src[start..end];
+
+    var it = std.mem.splitSequence(u8, body, "std.mem.eql(u8, name, \"");
+    _ = it.next();
+    while (it.next()) |rest| {
+        const name_end = std.mem.indexOfScalar(u8, rest, '"') orelse continue;
+        try std.testing.expect(isKnownFilter(rest[0..name_end]));
+    }
+
+    for (known_filters) |name| {
+        var buf: [64]u8 = undefined;
+        const needle = try std.fmt.bufPrint(&buf, "\"{s}\"", .{name});
+        try std.testing.expect(std.mem.indexOf(u8, body, needle) != null);
+    }
+}
+
+test "findUnknownFilter reports a filter the engine does not implement" {
+    const gpa = std.testing.allocator;
+
+    try std.testing.expect(findUnknownFilter("${{ item.title | uppercase }}", gpa) == null);
+    try std.testing.expect(findUnknownFilter("${{ item.title | upper | trim }}", gpa) == null);
+
+    const unknown = findUnknownFilter("${{ item.title | uppercasee }}", gpa) orelse return error.TestUnexpectedResult;
+    defer gpa.free(unknown);
+    try std.testing.expectEqualStrings("uppercasee", unknown);
+
+    // A chain and a filter inside a function argument are found too.
+    const chained = findUnknownFilter("${{ item.title | upper | nope }}", gpa) orelse return error.TestUnexpectedResult;
+    defer gpa.free(chained);
+    try std.testing.expectEqualStrings("nope", chained);
+
+    const nested = findUnknownFilter("${{ default(item.title | nope, 'x') }}", gpa) orelse return error.TestUnexpectedResult;
+    defer gpa.free(nested);
+    try std.testing.expectEqualStrings("nope", nested);
+}
+
+/// Lint-only shape checks the engine itself tolerates: an unterminated string,
+/// an unbalanced bracket, and an expression that stops on an operator.
+fn checkExpressionShape(expr: []const u8) CliError!void {
+    var depth: i32 = 0;
+    var quote: ?u8 = null;
+    var i: usize = 0;
+    while (i < expr.len) : (i += 1) {
+        const c = expr[i];
+        if (quote) |q| {
+            if (c == 92) {
+                i += 1;
+                continue;
+            }
+            if (c == q) quote = null;
+            continue;
+        }
+        switch (c) {
+            39, 34 => quote = c,
+            '(', '[' => depth += 1,
+            ')', ']' => {
+                depth -= 1;
+                if (depth < 0) return CliError.Pipeline;
+            },
+            else => {},
+        }
+    }
+    if (quote != null or depth != 0) return CliError.Pipeline;
+
+    const trimmed = std.mem.trim(u8, expr, " \t\r\n");
+    if (trimmed.len == 0) return CliError.Pipeline;
+    switch (trimmed[trimmed.len - 1]) {
+        '+', '-', '*', '/', '%', '&', '|', '=', '<', '>', '?', ':', ',', '.', '!' => return CliError.Pipeline,
+        else => {},
+    }
+}
+
+/// Every opening marker has to be closed; an unterminated one produces no
+/// marker at all, so the delimiters are checked separately.
+fn checkMarkerDelimiters(template: []const u8) CliError!void {
+    var rest = template;
+    while (std.mem.indexOf(u8, rest, "${{ ")) |pos| {
+        const after = rest[pos + 4 ..];
+        const close = std.mem.indexOf(u8, after, "}}") orelse return CliError.Pipeline;
+        rest = after[close + 2 ..];
+    }
+}
+
+pub fn checkTemplateSyntax(template: []const u8, allocator: std.mem.Allocator) CliError!void {
+    try checkMarkerDelimiters(template);
+    const markers = try findTemplateMarkers(template, allocator);
+    defer {
+        for (markers) |m| allocator.free(m.expr);
+        allocator.free(markers);
+    }
+    if (markers.len == 0) {
+        // An unterminated marker produces no marker at all, so the delimiters
+        // are checked separately.
+        return;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const arena_alloc = arena.allocator();
+
+    for (markers) |m| {
+        const lexer = try arena_alloc.create(Lexer);
+        lexer.* = Lexer{ .input = m.expr, .pos = 0, .allocator = arena_alloc };
+        const parser = try arena_alloc.create(Parser);
+        parser.* = Parser{ .lexer = lexer, .current = .Eof };
+        // The parser may stop before the end of an expression (a function call
+        // can leave the closing parenthesis), so only a parse error counts; the
+        // shape check above covers what the parser lets through.
+        _ = parser.parse() catch return CliError.Pipeline;
+        try checkExpressionShape(m.expr);
+    }
+}
+
+test "checkTemplateSyntax accepts well-formed templates and reports unterminated ones" {
+    const gpa = std.testing.allocator;
+
+    try checkTemplateSyntax("plain text", gpa);
+    try checkTemplateSyntax("${{ args.limit }}", gpa);
+    try checkTemplateSyntax("${{ item.title | uppercase }} and ${{ index + 1 }}", gpa);
+    try checkTemplateSyntax("${{ Math.min((args.limit ? args.limit : 20) + 10, 50) }}", gpa);
+
+    // Unterminated marker, missing operand, unclosed string, unbalanced bracket.
+    try std.testing.expectError(CliError.Pipeline, checkTemplateSyntax("${{ args.limit ", gpa));
+    try std.testing.expectError(CliError.Pipeline, checkTemplateSyntax("${{ 1 + }}", gpa));
+    try std.testing.expectError(CliError.Pipeline, checkTemplateSyntax("${{ 'abc }}", gpa));
+    try std.testing.expectError(CliError.Pipeline, checkTemplateSyntax("${{ (1 + 2 }}", gpa));
 }
 
 /// Render a single template string

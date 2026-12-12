@@ -6,15 +6,83 @@ const ArgDef = @import("core").ArgDef;
 const ArgType = @import("core").ArgType;
 const NavigateBefore = @import("core").NavigateBefore;
 const CliError = @import("core").CliError;
+const Report = @import("report.zig").Report;
+const schema = @import("schema.zig");
+
+/// Strategy names the parser understands.
+fn isKnownStrategy(value: []const u8) bool {
+    const known = [_][]const u8{ "public", "cookie", "header", "intercept", "ui" };
+    for (known) |name| {
+        if (std.mem.eql(u8, name, value)) return true;
+    }
+    return false;
+}
+
+/// Argument type names the parser understands.
+fn isKnownArgType(value: []const u8) bool {
+    const known = [_][]const u8{ "int", "number", "bool", "boolean", "str", "string" };
+    for (known) |name| {
+        if (std.mem.eql(u8, name, value)) return true;
+    }
+    return false;
+}
 
 /// Parse a YAML adapter file content into a CliCommand.
 /// This is a simplified YAML parser that handles the basic adapter format.
 pub fn parseYamlAdapter(allocator: std.mem.Allocator, content: []const u8) !CliCommand {
+    return parseYamlAdapterDiag(allocator, content, null);
+}
+
+/// Same as `parseYamlAdapter`, but records line-numbered diagnostics in
+/// `report` instead of logging them. `autocli validate` uses this.
+pub fn parseYamlAdapterDiag(
+    allocator: std.mem.Allocator,
+    content: []const u8,
+    report: ?*Report,
+) !CliCommand {
     var cmd = CliCommand{
         .site = "",
         .name = "",
         .description = "",
     };
+
+    // Anchors declared on top-level keys have to be known before the scan
+    // resolves top-level aliases, and step parsing registers its own anchors
+    // while it walks the pipeline.
+    var anchors: AnchorTable = .{ .allocator = allocator };
+    defer anchors.deinit();
+    try collectTopLevelAnchors(allocator, &anchors, content, report);
+
+    // Any failure below has to release what is already allocated: the scalar
+    // fields are owned as soon as the scan assigns them, while args, columns
+    // and pipeline are only owned once their own parse step succeeded.
+    var args_owned = false;
+    var columns_owned = false;
+    errdefer {
+        if (cmd.site.len != 0) allocator.free(cmd.site);
+        if (cmd.name.len != 0) allocator.free(cmd.name);
+        if (cmd.description.len != 0) allocator.free(cmd.description);
+        if (cmd.domain) |d| allocator.free(d);
+        switch (cmd.navigate_before) {
+            .url => |u| allocator.free(u),
+            .bool => {},
+        }
+        if (cmd.pipeline) |steps| {
+            for (steps) |step| @import("core").freeJsonValue(allocator, step);
+            allocator.free(steps);
+        }
+        if (args_owned) {
+            for (cmd.args) |arg| freeArgDef(allocator, arg);
+            allocator.free(cmd.args);
+        }
+        if (columns_owned) {
+            for (cmd.columns) |col| allocator.free(col);
+            allocator.free(cmd.columns);
+        }
+    }
+
+    var seen_top = std.StringHashMap(void).init(allocator);
+    defer seen_top.deinit();
 
     var lines = std.mem.splitScalar(u8, content, '\n');
     var in_args = false;
@@ -33,6 +101,8 @@ pub fn parseYamlAdapter(allocator: std.mem.Allocator, content: []const u8) !CliC
         for (arg_block.items) |line| allocator.free(line);
         arg_block.deinit(allocator);
     }
+    var arg_block_numbers = std.ArrayList(usize).empty;
+    defer arg_block_numbers.deinit(allocator);
     var args_indent: usize = 0;
 
     var columns_list = std.ArrayList([]const u8).empty;
@@ -46,21 +116,26 @@ pub fn parseYamlAdapter(allocator: std.mem.Allocator, content: []const u8) !CliC
     // Pipeline parsing state: collect ALL lines within the pipeline section
     // grouped into step blocks. Each step block starts with "- " and includes
     // subsequent indented lines until the next "- " at the same indent level.
-    var pipeline_step_groups = std.ArrayList([]const []const u8).empty;
+    var pipeline_step_groups = std.ArrayList(StepGroup).empty;
     defer {
         for (pipeline_step_groups.items) |group| {
-            for (group) |line| allocator.free(line);
-            allocator.free(group);
+            for (group.lines) |line| allocator.free(line);
+            allocator.free(group.lines);
+            allocator.free(group.numbers);
         }
         pipeline_step_groups.deinit(allocator);
     }
     var current_step_lines = std.ArrayList([]const u8).empty;
     defer current_step_lines.deinit(allocator);
+    var current_step_numbers = std.ArrayList(usize).empty;
+    defer current_step_numbers.deinit(allocator);
     var pipeline_indent: usize = 0;
     var step_indent: usize = 0;
     var collecting_step: bool = false;
 
-    while (lines.next()) |line| {
+    var line_no: usize = 0;
+    while (lines.next()) |line| : (line_no += 1) {
+        const number = line_no + 1;
         const trimmed = std.mem.trim(u8, line, " \r\t");
         const indent = countIndent(line);
 
@@ -71,6 +146,7 @@ pub fn parseYamlAdapter(allocator: std.mem.Allocator, content: []const u8) !CliC
                 in_args = false;
             } else {
                 try arg_block.append(allocator, try allocator.dupe(u8, line));
+                try arg_block_numbers.append(allocator, number);
                 last_indent = indent;
                 continue;
             }
@@ -82,6 +158,7 @@ pub fn parseYamlAdapter(allocator: std.mem.Allocator, content: []const u8) !CliC
             (trimmed.len == 0 or std.mem.startsWith(u8, trimmed, "#")))
         {
             try current_step_lines.append(allocator, try allocator.dupe(u8, line));
+            try current_step_numbers.append(allocator, number);
             continue;
         }
 
@@ -92,8 +169,7 @@ pub fn parseYamlAdapter(allocator: std.mem.Allocator, content: []const u8) !CliC
         if (in_pipeline and indent <= pipeline_indent and !std.mem.startsWith(u8, trimmed, "- ") and trimmed.len > 0) {
             // End of pipeline section - flush current step
             if (collecting_step and current_step_lines.items.len > 0) {
-                const group = try current_step_lines.toOwnedSlice(allocator);
-                try pipeline_step_groups.append(allocator, group);
+                try flushStepGroup(allocator, &pipeline_step_groups, &current_step_lines, &current_step_numbers);
             }
             in_pipeline = false;
             collecting_step = false;
@@ -113,25 +189,26 @@ pub fn parseYamlAdapter(allocator: std.mem.Allocator, content: []const u8) !CliC
                     // Nested list item inside current step (e.g. args: - value)
                     // Treat as sub-line, not a new step group
                     try current_step_lines.append(allocator, try allocator.dupe(u8, line));
+                    try current_step_numbers.append(allocator, number);
                 } else {
                     // New step - flush previous step first
                     if (collecting_step and current_step_lines.items.len > 0) {
-                        const group = try current_step_lines.toOwnedSlice(allocator);
-                        try pipeline_step_groups.append(allocator, group);
+                        try flushStepGroup(allocator, &pipeline_step_groups, &current_step_lines, &current_step_numbers);
                     }
                     // Start collecting new step
                     collecting_step = true;
                     step_indent = indent;
                     try current_step_lines.append(allocator, try allocator.dupe(u8, line));
+                    try current_step_numbers.append(allocator, number);
                 }
             } else if (collecting_step and indent > step_indent) {
                 // Sub-line of current step (more indented than the "- " line)
                 try current_step_lines.append(allocator, try allocator.dupe(u8, line));
+                try current_step_numbers.append(allocator, number);
             } else if (indent == 0) {
                 // Top-level key reached - flush and stop
                 if (collecting_step and current_step_lines.items.len > 0) {
-                    const group = try current_step_lines.toOwnedSlice(allocator);
-                    try pipeline_step_groups.append(allocator, group);
+                    try flushStepGroup(allocator, &pipeline_step_groups, &current_step_lines, &current_step_numbers);
                 }
                 in_pipeline = false;
                 collecting_step = false;
@@ -143,10 +220,16 @@ pub fn parseYamlAdapter(allocator: std.mem.Allocator, content: []const u8) !CliC
         // Parse key: value pairs
         if (std.mem.indexOf(u8, trimmed, ":")) |colon_pos| {
             const key = std.mem.trim(u8, trimmed[0..colon_pos], " \t");
-            const value = std.mem.trim(u8, trimmed[colon_pos + 1 ..], " \t");
+            const raw_value = std.mem.trim(u8, trimmed[colon_pos + 1 ..], " \t");
+            const value = topLevelScalar(&anchors, raw_value);
 
             if (indent == 0) {
                 // Top-level keys
+                if (seen_top.contains(key)) {
+                    if (report) |r| r.add(number, .warning, "duplicate top-level key '{s}'", .{key}) catch {};
+                } else {
+                    seen_top.put(key, {}) catch {};
+                }
                 if (std.mem.eql(u8, key, "site")) {
                     // A repeated key would orphan the previous allocation.
                     allocator.free(cmd.site);
@@ -159,7 +242,13 @@ pub fn parseYamlAdapter(allocator: std.mem.Allocator, content: []const u8) !CliC
                     allocator.free(cmd.description);
                     cmd.description = try allocator.dupe(u8, unquote(value));
                 } else if (std.mem.eql(u8, key, "strategy")) {
-                    cmd.strategy = Strategy.fromString(unquote(value));
+                    const raw_strategy = unquote(value);
+                    cmd.strategy = Strategy.fromString(raw_strategy);
+                    if (report) |r| {
+                        if (!isKnownStrategy(raw_strategy)) {
+                            r.add(number, .warning, "unknown strategy '{s}', falling back to public", .{raw_strategy}) catch {};
+                        }
+                    }
                 } else if (std.mem.eql(u8, key, "browser")) {
                     cmd.browser = std.mem.eql(u8, unquote(value), "true");
                 } else if (std.mem.eql(u8, key, "domain")) {
@@ -200,6 +289,8 @@ pub fn parseYamlAdapter(allocator: std.mem.Allocator, content: []const u8) !CliC
                     in_pipeline = true;
                     pipeline_indent = indent;
                     collecting_step = false;
+                } else if (report) |r| {
+                    r.add(number, .warning, "unknown top-level key '{s}'", .{key}) catch {};
                 }
             } else if (in_columns and indent == 2) {
                 // Individual column items in list format
@@ -219,33 +310,638 @@ pub fn parseYamlAdapter(allocator: std.mem.Allocator, content: []const u8) !CliC
 
     // Flush last step if still collecting
     if (collecting_step and current_step_lines.items.len > 0) {
-        const group = try current_step_lines.toOwnedSlice(allocator);
-        try pipeline_step_groups.append(allocator, group);
+        try flushStepGroup(allocator, &pipeline_step_groups, &current_step_lines, &current_step_numbers);
     }
 
     // Parse the collected pipeline step groups into JSON values
     if (pipeline_step_groups.items.len > 0) {
-        cmd.pipeline = try parsePipelineStepGroups(allocator, pipeline_step_groups.items);
+        cmd.pipeline = try parsePipelineStepGroups(allocator, pipeline_step_groups.items, &anchors, report);
     }
 
     // Set parsed fields
-    cmd.args = try parseArgsBlock(allocator, arg_block.items);
+    cmd.args = try parseArgsBlock(allocator, arg_block.items, arg_block_numbers.items, &anchors, report);
+    args_owned = true;
     cmd.columns = try columns_list.toOwnedSlice(allocator);
+    columns_owned = true;
 
-    // Validate required fields. On failure every allocation made above has to
-    // be released, otherwise a malformed adapter leaks memory.
+    // Validate required fields. The errdefer above releases every allocation
+    // made so far, otherwise a malformed adapter leaks memory.
     if (cmd.site.len == 0 or cmd.name.len == 0) {
-        freePartialCommand(allocator, cmd);
+        if (report) |r| {
+            if (cmd.site.len == 0) r.add(0, .err, "missing required key 'site'", .{}) catch {};
+            if (cmd.name.len == 0) r.add(0, .err, "missing required key 'name'", .{}) catch {};
+        }
         return CliError.AdapterLoad;
     }
 
     return cmd;
 }
 
+// ---------------------------------------------------------------------------
+// Anchors, aliases and merge keys
+// ---------------------------------------------------------------------------
+
+/// Marker that turns a scalar into a template expression.
+const template_open = "$" ++ "{";
+
+/// The node parser is mutually recursive, so its functions need a declared
+/// error set instead of an inferred one.
+const NodeError = std.mem.Allocator.Error || CliError;
+
+/// Deep copy of a parsed node. Every alias hands out a copy, because each node
+/// of the finished command is owned exactly once.
+fn cloneValue(allocator: std.mem.Allocator, value: json.Value) !json.Value {
+    switch (value) {
+        .string => |s| return .{ .string = try allocator.dupe(u8, s) },
+        .object => |obj| {
+            var copy = try json.ObjectMap.init(allocator, &[_][]const u8{}, &[_]json.Value{});
+            errdefer @import("core").freeJsonValue(allocator, .{ .object = copy });
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const key = try allocator.dupe(u8, entry.key_ptr.*);
+                const child = cloneValue(allocator, entry.value_ptr.*) catch |err| {
+                    allocator.free(key);
+                    return err;
+                };
+                copy.put(allocator, key, child) catch |err| {
+                    allocator.free(key);
+                    @import("core").freeJsonValue(allocator, child);
+                    return err;
+                };
+            }
+            return .{ .object = copy };
+        },
+        .array => |arr| {
+            var copy = std.array_list.Managed(json.Value).init(allocator);
+            errdefer {
+                for (copy.items) |item| @import("core").freeJsonValue(allocator, item);
+                copy.deinit();
+            }
+            for (arr.items) |item| {
+                const child = try cloneValue(allocator, item);
+                copy.append(child) catch |err| {
+                    @import("core").freeJsonValue(allocator, child);
+                    return err;
+                };
+            }
+            return .{ .array = copy };
+        },
+        else => return value,
+    }
+}
+
+/// Anchors declared anywhere in one adapter document. YAML requires an anchor
+/// to be declared before it is referenced, and this parser reads the document
+/// in order, so a single forward pass is enough.
+const AnchorTable = struct {
+    allocator: std.mem.Allocator,
+    map: std.StringHashMapUnmanaged(json.Value) = .empty,
+
+    /// Stores a copy of value under name; the table owns both.
+    fn put(self: *AnchorTable, name: []const u8, value: json.Value) !void {
+        const owned_name = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned_name);
+        if (self.map.fetchRemove(owned_name)) |old| {
+            self.allocator.free(old.key);
+            @import("core").freeJsonValue(self.allocator, old.value);
+        }
+        try self.map.put(self.allocator, owned_name, value);
+    }
+
+    fn get(self: *const AnchorTable, name: []const u8) ?json.Value {
+        return self.map.get(name);
+    }
+
+    fn deinit(self: *AnchorTable) void {
+        var it = self.map.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            @import("core").freeJsonValue(self.allocator, entry.value_ptr.*);
+        }
+        self.map.deinit(self.allocator);
+    }
+};
+
+/// One pipeline step: its raw lines plus the document line number of each.
+const StepGroup = struct {
+    lines: [][]const u8,
+    numbers: []usize,
+};
+
+/// Move the collected step lines into `groups`, keeping their line numbers.
+fn flushStepGroup(
+    allocator: std.mem.Allocator,
+    groups: *std.ArrayList(StepGroup),
+    lines: *std.ArrayList([]const u8),
+    numbers: *std.ArrayList(usize),
+) !void {
+    const owned_lines = try lines.toOwnedSlice(allocator);
+    errdefer {
+        for (owned_lines) |line| allocator.free(line);
+        allocator.free(owned_lines);
+    }
+    const owned_numbers = try numbers.toOwnedSlice(allocator);
+    try groups.append(allocator, .{ .lines = owned_lines, .numbers = owned_numbers });
+}
+
+/// Record a diagnostic, or log it when no report is collecting.
+fn emitAt(rep: ?*Report, line: usize, comptime fmt: []const u8, args: anytype) void {
+    if (rep) |r| {
+        r.add(line, .err, fmt, args) catch {};
+    } else {
+        std.log.warn(fmt, args);
+    }
+}
+
+fn emit(p: NodeParser, index: usize, comptime fmt: []const u8, args: anytype) void {
+    const line = if (index < p.numbers.len) p.numbers[index] else 0;
+    emitAt(p.report, line, fmt, args);
+}
+
+fn contains(list: []const []const u8, needle: []const u8) bool {
+    for (list) |item| {
+        if (std.mem.eql(u8, item, needle)) return true;
+    }
+    return false;
+}
+
+/// Check one parsed step against the step catalog in `schema.zig`.
+fn lintStep(p: NodeParser, step: json.Value, line: usize) void {
+    const r = p.report orelse return;
+    const obj = switch (step) {
+        .object => |o| o,
+        else => {
+            r.add(line, .err, "a pipeline step must be an object", .{}) catch {};
+            return;
+        },
+    };
+    if (obj.count() != 1) {
+        r.add(line, .err, "a step object must have exactly one key, found {d}", .{obj.count()}) catch {};
+        return;
+    }
+    var it = obj.iterator();
+    const entry = it.next().?;
+    const name = entry.key_ptr.*;
+    const spec = schema.find(name) orelse {
+        r.add(line, .err, "unknown step '{s}'", .{name}) catch {};
+        return;
+    };
+    const params = entry.value_ptr.*;
+
+    if (std.mem.eql(u8, name, "fetch")) {
+        const url_text = switch (params) {
+            .string => |text| text,
+            .object => |o| switch (o.get("url") orelse .null) {
+                .string => |text| text,
+                else => "",
+            },
+            else => "",
+        };
+        // A template may build the scheme at run time, so only a literal URL
+        // without http(s) is reported.
+        if (params == .object) {
+            if (params.object.get("on_error")) |on_error| {
+                const text = switch (on_error) {
+                    .string => |t| t,
+                    else => "",
+                };
+                if (!std.mem.eql(u8, text, "fail") and !std.mem.eql(u8, text, "skip")) {
+                    r.add(line, .warning, "fetch on_error must be fail or skip, got '{s}'", .{text}) catch {};
+                }
+            }
+        }
+        if (url_text.len > 0 and std.mem.indexOf(u8, url_text, template_open) == null) {
+            if (!std.mem.startsWith(u8, url_text, "http://") and !std.mem.startsWith(u8, url_text, "https://")) {
+                r.add(line, .warning, "fetch url '{s}' has no http(s) scheme", .{url_text}) catch {};
+            }
+        }
+    }
+
+    if (params != .object) {
+        if (!spec.scalar) {
+            r.add(line, .err, "step '{s}' needs an object of parameters", .{name}) catch {};
+        }
+        return;
+    }
+    if (spec.open_keys) return;
+    var kit = params.object.iterator();
+    while (kit.next()) |kv| {
+        const key = kv.key_ptr.*;
+        if (contains(spec.keys, key)) continue;
+        if (contains(spec.ignored_keys, key)) {
+            r.add(line, .warning, "step '{s}' ignores key '{s}'", .{ name, key }) catch {};
+        } else {
+            r.add(line, .warning, "step '{s}' does not read key '{s}'", .{ name, key }) catch {};
+        }
+    }
+}
+
+const NodeParser = struct {
+    allocator: std.mem.Allocator,
+    anchors: *AnchorTable,
+    /// Document line number of every entry in the `lines` slice the parser was
+    /// given; empty when the caller does not track them.
+    numbers: []const usize = &.{},
+    /// Diagnostics collector; null on the runtime path, which logs instead.
+    report: ?*Report = null,
+};
+
+const NodeResult = struct {
+    value: json.Value,
+    /// Index of the first line that was not consumed.
+    next: usize,
+};
+
+const NodeTokenKind = enum { anchor, alias };
+
+const NodeToken = struct {
+    kind: NodeTokenKind,
+    name: []const u8,
+    /// Whatever follows the token on the same line.
+    rest: []const u8,
+};
+
+/// Split a leading "&anchor" or "*alias" token off a value.
+fn leadingNodeToken(value: []const u8) ?NodeToken {
+    if (value.len < 2) return null;
+    const kind: NodeTokenKind = switch (value[0]) {
+        '&' => .anchor,
+        '*' => .alias,
+        else => return null,
+    };
+    var end: usize = 1;
+    while (end < value.len and value[end] != ' ' and value[end] != '\t') end += 1;
+    if (end == 1) return null;
+    // A scalar such as "&foo=bar" is not an anchor: anchor names are limited
+    // to the characters a YAML anchor may carry.
+    for (value[1..end]) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-' and c != '.') return null;
+    }
+    return .{
+        .kind = kind,
+        .name = value[1..end],
+        .rest = std.mem.trim(u8, value[end..], " \t\r"),
+    };
+}
+
+/// Index of the first line at or after "from" that carries content.
+fn nextSubstantive(lines: []const []const u8, from: usize) ?usize {
+    var i = from;
+    while (i < lines.len) : (i += 1) {
+        const trimmed = std.mem.trim(u8, lines[i], " \r\t");
+        if (trimmed.len == 0) continue;
+        if (std.mem.startsWith(u8, trimmed, "#")) continue;
+        return i;
+    }
+    return null;
+}
+
+/// Position of the colon that separates a key from its value in a sequence
+/// item. A colon only starts a mapping when a space or the end of the line
+/// follows it, so "- https://example.com" stays a scalar.
+fn findMappingColon(text: []const u8) ?usize {
+    if (text.len == 0) return null;
+    if (text[0] == '"' or text[0] == '\'') return null;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] != ':') continue;
+        if (i + 1 == text.len) return i;
+        if (text[i + 1] == ' ' or text[i + 1] == '\t') return i;
+    }
+    return null;
+}
+
+fn parseScalarValue(allocator: std.mem.Allocator, raw: []const u8) !json.Value {
+    const unquoted = unquote(raw);
+    if (std.mem.indexOf(u8, unquoted, template_open) != null) {
+        return .{ .string = try allocator.dupe(u8, unquoted) };
+    }
+    return parseJsonPrimitive(allocator, unquoted);
+}
+
+/// Parse the value of a key or a sequence item.
+///
+/// "next_from" is the first line that may belong to this value, "key_indent"
+/// the indentation of the line the key sits on. A leading "&anchor" or
+/// "*alias" is honoured, an empty value takes the deeper-indented block that
+/// follows (mapping or sequence), and a block scalar keeps its body.
+fn parseNodeValue(
+    p: NodeParser,
+    lines: []const []const u8,
+    next_from: usize,
+    key_indent: usize,
+    inline_text: []const u8,
+) NodeError!NodeResult {
+    const allocator = p.allocator;
+    const key_index = if (next_from > 0) next_from - 1 else 0;
+
+    var rest = inline_text;
+    var anchor_name: ?[]const u8 = null;
+    var alias_name: ?[]const u8 = null;
+
+    if (leadingNodeToken(rest)) |tok| {
+        switch (tok.kind) {
+            .anchor => anchor_name = tok.name,
+            .alias => {
+                if (tok.rest.len != 0) {
+                    emit(p, key_index, "adapter: alias '*{s}' must be the whole value", .{tok.name});
+                    return CliError.AdapterLoad;
+                }
+                alias_name = tok.name;
+            },
+        }
+        rest = tok.rest;
+    }
+
+    var result: NodeResult = undefined;
+    if (alias_name) |name| {
+        const stored = p.anchors.get(name) orelse {
+            emit(p, key_index, "adapter: unknown alias '*{s}'", .{name});
+            return CliError.AdapterLoad;
+        };
+        result = .{ .value = try cloneValue(allocator, stored), .next = next_from };
+    } else if (parseBlockIndicator(rest)) |style| {
+        const block = try collectBlock(allocator, lines, next_from, key_indent, style);
+        result = .{ .value = .{ .string = block.text }, .next = block.next };
+    } else if (rest.len != 0) {
+        result = .{ .value = try parseScalarValue(allocator, rest), .next = next_from };
+    } else if (nextSubstantive(lines, next_from)) |idx| {
+        const child_indent = countIndent(lines[idx]);
+        const child_trimmed = std.mem.trim(u8, lines[idx], " \r\t");
+        if (std.mem.startsWith(u8, child_trimmed, "- ")) {
+            if (child_indent < key_indent) {
+                result = .{ .value = .null, .next = next_from };
+            } else {
+                result = try parseSequenceBlock(p, lines, idx, child_indent);
+            }
+        } else if (child_indent > key_indent) {
+            result = try parseMappingBlock(p, lines, idx, child_indent, null);
+        } else {
+            result = .{ .value = .null, .next = next_from };
+        }
+    } else {
+        result = .{ .value = .null, .next = next_from };
+    }
+
+    if (anchor_name) |name| {
+        const copy = cloneValue(allocator, result.value) catch |err| {
+            @import("core").freeJsonValue(allocator, result.value);
+            return err;
+        };
+        p.anchors.put(name, copy) catch |err| {
+            @import("core").freeJsonValue(allocator, copy);
+            @import("core").freeJsonValue(allocator, result.value);
+            return err;
+        };
+    }
+    return result;
+}
+
+/// Merge every entry of the mappings named by a "<<" key into obj. Keys that
+/// obj already holds win, and an earlier alias in a sequence wins over a later
+/// one, as the YAML merge key specifies.
+fn applyMergeKey(
+    p: NodeParser,
+    obj: *json.ObjectMap,
+    next_from: usize,
+    value_text: []const u8,
+    line_index: usize,
+) NodeError!usize {
+    const allocator = p.allocator;
+    const trimmed = std.mem.trim(u8, value_text, " \t\r");
+
+    var names = std.ArrayList([]const u8).empty;
+    defer names.deinit(allocator);
+
+    if (trimmed.len >= 2 and trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']') {
+        var it = std.mem.splitScalar(u8, trimmed[1 .. trimmed.len - 1], ',');
+        while (it.next()) |raw| {
+            const item = std.mem.trim(u8, raw, " \t\r");
+            if (item.len == 0) continue;
+            if (item[0] != '*' or item.len < 2) {
+                emit(p, line_index, "adapter: merge key '<<' only takes aliases, got '{s}'", .{item});
+                return CliError.AdapterLoad;
+            }
+            try names.append(allocator, item[1..]);
+        }
+    } else if (trimmed.len >= 2 and trimmed[0] == '*') {
+        try names.append(allocator, trimmed[1..]);
+    } else {
+        emit(p, line_index, "adapter: merge key '<<' needs an alias", .{});
+        return CliError.AdapterLoad;
+    }
+
+    for (names.items) |name| {
+        const stored = p.anchors.get(name) orelse {
+            emit(p, line_index, "adapter: merge key references unknown alias '*{s}'", .{name});
+            return CliError.AdapterLoad;
+        };
+        const source = switch (stored) {
+            .object => |o| o,
+            else => {
+                emit(p, line_index, "adapter: merge key alias '*{s}' is not a mapping", .{name});
+                return CliError.AdapterLoad;
+            },
+        };
+        var it = source.iterator();
+        while (it.next()) |entry| {
+            if (obj.get(entry.key_ptr.*) != null) continue;
+            const key = try allocator.dupe(u8, entry.key_ptr.*);
+            const child = cloneValue(allocator, entry.value_ptr.*) catch |err| {
+                allocator.free(key);
+                return err;
+            };
+            try putOwned(allocator, obj, key, child);
+        }
+    }
+
+    return next_from;
+}
+
+/// Parse one "key: value" entry into obj and return the next line index.
+fn parseMappingEntry(
+    p: NodeParser,
+    obj: *json.ObjectMap,
+    lines: []const []const u8,
+    next_from: usize,
+    key_indent: usize,
+    key_text: []const u8,
+    value_text: []const u8,
+) NodeError!usize {
+    const allocator = p.allocator;
+    if (std.mem.eql(u8, key_text, "<<")) {
+        return applyMergeKey(p, obj, next_from, value_text, if (next_from > 0) next_from - 1 else 0);
+    }
+    const key = try allocator.dupe(u8, key_text);
+    const node = parseNodeValue(p, lines, next_from, key_indent, value_text) catch |err| {
+        allocator.free(key);
+        return err;
+    };
+    try putOwned(allocator, obj, key, node.value);
+    return node.next;
+}
+
+/// Parse a block of "key: value" lines at "indent".
+///
+/// "first_content" carries the text of a key line that is not part of "lines",
+/// which is how a "- key: value" sequence item is parsed.
+fn parseMappingBlock(
+    p: NodeParser,
+    lines: []const []const u8,
+    start: usize,
+    indent: usize,
+    first_content: ?[]const u8,
+) NodeError!NodeResult {
+    const allocator = p.allocator;
+    var obj = try json.ObjectMap.init(allocator, &[_][]const u8{}, &[_]json.Value{});
+    errdefer @import("core").freeJsonValue(allocator, .{ .object = obj });
+
+    var i = start;
+    if (first_content) |content| {
+        if (splitKeyValue(content)) |kv| {
+            i = try parseMappingEntry(p, &obj, lines, start, indent, kv.key, kv.value);
+        }
+    }
+
+    while (i < lines.len) {
+        const trimmed = std.mem.trim(u8, lines[i], " \r\t");
+        if (trimmed.len == 0 or std.mem.startsWith(u8, trimmed, "#")) {
+            i += 1;
+            continue;
+        }
+        const line_indent = countIndent(lines[i]);
+        if (line_indent < indent) break;
+        if (line_indent > indent) {
+            // A deeper line that no key claimed: malformed input, skip it.
+            i += 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, trimmed, "- ")) break;
+
+        const kv = splitKeyValue(trimmed) orelse {
+            i += 1;
+            continue;
+        };
+        i = try parseMappingEntry(p, &obj, lines, i + 1, line_indent, kv.key, kv.value);
+    }
+
+    return .{ .value = .{ .object = obj }, .next = i };
+}
+
+/// Parse a block of "- item" lines at "indent".
+fn parseSequenceBlock(
+    p: NodeParser,
+    lines: []const []const u8,
+    start: usize,
+    indent: usize,
+) NodeError!NodeResult {
+    const allocator = p.allocator;
+    var arr = std.array_list.Managed(json.Value).init(allocator);
+    errdefer {
+        for (arr.items) |item| @import("core").freeJsonValue(allocator, item);
+        arr.deinit();
+    }
+
+    var i = start;
+    while (i < lines.len) {
+        const trimmed = std.mem.trim(u8, lines[i], " \r\t");
+        if (trimmed.len == 0 or std.mem.startsWith(u8, trimmed, "#")) {
+            i += 1;
+            continue;
+        }
+        const line_indent = countIndent(lines[i]);
+        if (line_indent < indent) break;
+        if (line_indent > indent) {
+            i += 1;
+            continue;
+        }
+        if (!std.mem.startsWith(u8, trimmed, "- ")) break;
+
+        const content = std.mem.trim(u8, trimmed[2..], " \t\r");
+        const node = if (findMappingColon(content) != null)
+            try parseMappingBlock(p, lines, i + 1, line_indent + 2, content)
+        else
+            try parseNodeValue(p, lines, i + 1, line_indent, content);
+
+        arr.append(node.value) catch |err| {
+            @import("core").freeJsonValue(allocator, node.value);
+            return err;
+        };
+        i = node.next;
+    }
+
+    return .{ .value = .{ .array = arr }, .next = i };
+}
+
+/// Resolve a top-level scalar that carries an anchor or an alias.
+/// "&name value" yields "value" and "*name" yields the scalar the anchor holds.
+fn topLevelScalar(anchors: *const AnchorTable, value: []const u8) []const u8 {
+    const tok = leadingNodeToken(value) orelse return value;
+    return switch (tok.kind) {
+        .anchor => tok.rest,
+        .alias => blk: {
+            if (tok.rest.len != 0) break :blk value;
+            const stored = anchors.get(tok.name) orelse break :blk value;
+            break :blk switch (stored) {
+                .string => |s| s,
+                else => value,
+            };
+        },
+    };
+}
+
+/// Register the anchors declared on top-level keys, for example
+/// "defaults: &d" followed by an indented block. The main scan ignores unknown
+/// top-level keys, so those anchors have to be captured before it runs.
+fn collectTopLevelAnchors(
+    allocator: std.mem.Allocator,
+    anchors: *AnchorTable,
+    content: []const u8,
+    report: ?*Report,
+) !void {
+    var lines = std.ArrayList([]const u8).empty;
+    defer lines.deinit(allocator);
+    var numbers = std.ArrayList(usize).empty;
+    defer numbers.deinit(allocator);
+    var it = std.mem.splitScalar(u8, content, '\n');
+    var line_no: usize = 0;
+    while (it.next()) |line| : (line_no += 1) {
+        try lines.append(allocator, line);
+        try numbers.append(allocator, line_no + 1);
+    }
+
+    const parser: NodeParser = .{
+        .allocator = allocator,
+        .anchors = anchors,
+        .numbers = numbers.items,
+        .report = report,
+    };
+    var i: usize = 0;
+    while (i < lines.items.len) : (i += 1) {
+        const line = lines.items[i];
+        const trimmed = std.mem.trim(u8, line, " \r\t");
+        if (trimmed.len == 0 or std.mem.startsWith(u8, trimmed, "#")) continue;
+        // A block scalar body is always indented deeper than its key, so an
+        // unindented line can never be block content.
+        if (countIndent(line) != 0) continue;
+        const kv = splitKeyValue(trimmed) orelse continue;
+        const tok = leadingNodeToken(kv.value) orelse continue;
+        if (tok.kind != .anchor) continue;
+
+        const node = try parseNodeValue(parser, lines.items, i + 1, 0, kv.value);
+        @import("core").freeJsonValue(allocator, node.value);
+    }
+}
+
 /// Parse collected pipeline step groups into JSON values.
 /// Each group is a slice of lines: first line is "- key: value" or "- key:",
 /// subsequent lines are sub-properties with deeper indentation.
-fn parsePipelineStepGroups(allocator: std.mem.Allocator, groups: []const []const []const u8) ![]const json.Value {
+fn parsePipelineStepGroups(
+    allocator: std.mem.Allocator,
+    groups: []const StepGroup,
+    anchors: *AnchorTable,
+    report: ?*Report,
+) ![]const json.Value {
     var steps = std.ArrayList(json.Value).empty;
     errdefer {
         for (steps.items) |step| {
@@ -255,199 +951,41 @@ fn parsePipelineStepGroups(allocator: std.mem.Allocator, groups: []const []const
     }
 
     for (groups) |group| {
-        if (group.len == 0) continue;
+        if (group.lines.len == 0) continue;
 
-        const first_trimmed = std.mem.trim(u8, group[0], " \r\t");
+        const parser: NodeParser = .{
+            .allocator = allocator,
+            .anchors = anchors,
+            .numbers = group.numbers,
+            .report = report,
+        };
+
+        const first_trimmed = std.mem.trim(u8, group.lines[0], " \r\t");
         if (!std.mem.startsWith(u8, first_trimmed, "- ")) continue;
 
-        const content = first_trimmed[2..]; // Remove "- "
+        const content = std.mem.trim(u8, first_trimmed[2..], " \t\r");
+        const dash_indent = countIndent(group.lines[0]);
 
-        // The object map takes ownership of every key and value inserted into
-        // it, so it is released here unless it is handed over to `steps`.
-        var step_obj = try json.ObjectMap.init(allocator, &[_][]const u8{}, &[_]json.Value{});
-        var step_owned = true;
-        defer {
-            if (step_owned) @import("core").freeJsonValue(allocator, .{ .object = step_obj });
-        }
+        const node = if (splitKeyValue(content) != null)
+            try parseMappingBlock(parser, group.lines, 1, dash_indent + 2, content)
+        else blk: {
+            // A bare "- step_name" is a step without a value.
+            var obj = try json.ObjectMap.init(allocator, &[_][]const u8{}, &[_]json.Value{});
+            errdefer @import("core").freeJsonValue(allocator, .{ .object = obj });
+            const key = try allocator.dupe(u8, content);
+            try putOwned(allocator, &obj, key, .null);
+            break :blk NodeResult{ .value = .{ .object = obj }, .next = group.lines.len };
+        };
 
-        if (std.mem.indexOf(u8, content, ":")) |colon_pos| {
-            const key_raw = std.mem.trim(u8, content[0..colon_pos], " \t");
-            const key = try allocator.dupe(u8, key_raw);
-            var key_owned = true;
-            defer {
-                if (key_owned) allocator.free(key);
-            }
+        lintStep(parser, node.value, group.numbers[0]);
 
-            const value_str = std.mem.trim(u8, content[colon_pos + 1 ..], " \t");
-
-            if (parseBlockIndicator(value_str)) |style| {
-                // Block scalar: "- key: |" followed by the indented body.
-                const block = try collectBlock(allocator, group, 1, countIndent(group[0]), style);
-                try step_obj.put(allocator, key, .{ .string = block.text });
-                key_owned = false;
-            } else if (value_str.len == 0 and hasSubstantiveSubLine(group[1..])) {
-                // Multi-line object: "- key:" followed by indented sub-properties.
-                const obj = try parseStepObject(allocator, group[1..]);
-                var obj_owned = true;
-                defer {
-                    if (obj_owned) @import("core").freeJsonValue(allocator, .{ .object = obj });
-                }
-
-                try step_obj.put(allocator, key, .{ .object = obj });
-                key_owned = false;
-                obj_owned = false;
-            } else if (value_str.len > 0) {
-                // Inline value: "- key: value"
-                const unquoted = unquote(value_str);
-
-                if (std.mem.indexOf(u8, unquoted, "${{") != null) {
-                    // Template expression: keep it as a string.
-                    const template_str = try allocator.dupe(u8, unquoted);
-                    var template_owned = true;
-                    defer {
-                        if (template_owned) allocator.free(template_str);
-                    }
-                    try step_obj.put(allocator, key, .{ .string = template_str });
-                    template_owned = false;
-                } else {
-                    const value = try parseJsonPrimitive(allocator, unquoted);
-                    var value_owned = true;
-                    defer {
-                        if (value_owned) freePrimitiveValue(allocator, value);
-                    }
-                    try step_obj.put(allocator, key, value);
-                    value_owned = false;
-                }
-                key_owned = false;
-            } else {
-                // "- key:" without a value and without sub-properties.
-                try step_obj.put(allocator, key, .null);
-                key_owned = false;
-            }
-        } else {
-            // Just a step name with no value: "- step_name"
-            const step_name = try allocator.dupe(u8, std.mem.trim(u8, content, " \t"));
-            var name_owned = true;
-            defer {
-                if (name_owned) allocator.free(step_name);
-            }
-            try step_obj.put(allocator, step_name, .null);
-            name_owned = false;
-        }
-
-        try steps.append(allocator, .{ .object = step_obj });
-        step_owned = false;
+        steps.append(allocator, node.value) catch |err| {
+            @import("core").freeJsonValue(allocator, node.value);
+            return err;
+        };
     }
 
     return try steps.toOwnedSlice(allocator);
-}
-
-/// Build the object of a multi-line pipeline step from its sub-lines.
-/// A sub-line is either a "key: value" pair or a "- list_item" entry.
-fn parseStepObject(allocator: std.mem.Allocator, sub_lines: []const []const u8) !json.ObjectMap {
-    var obj = try json.ObjectMap.init(allocator, &[_][]const u8{}, &[_]json.Value{});
-    errdefer {
-        @import("core").freeJsonValue(allocator, .{ .object = obj });
-    }
-
-    const JsonArray = std.array_list.Managed(json.Value);
-    // `list_key` is the key of the list that is currently being collected.
-    var list_key: ?[]const u8 = null;
-    var list_items = JsonArray.init(allocator);
-    defer {
-        if (list_key) |lk| allocator.free(lk);
-        for (list_items.items) |item| freePrimitiveValue(allocator, item);
-        list_items.deinit();
-    }
-
-    var li: usize = 0;
-    while (li < sub_lines.len) : (li += 1) {
-        const sub_line = sub_lines[li];
-        const sub_trimmed = std.mem.trim(u8, sub_line, " \r\t");
-        if (sub_trimmed.len == 0) continue;
-        if (std.mem.startsWith(u8, sub_trimmed, "#")) continue;
-
-        if (std.mem.startsWith(u8, sub_trimmed, "- ")) {
-            // List item: append a value to the array of the current key.
-            const item_str = unquote(sub_trimmed[2..]);
-            if (std.mem.indexOf(u8, item_str, "${{") != null) {
-                const template_str = try allocator.dupe(u8, item_str);
-                list_items.append(.{ .string = template_str }) catch |err| {
-                    allocator.free(template_str);
-                    return err;
-                };
-            } else {
-                const val = try parseJsonPrimitive(allocator, item_str);
-                list_items.append(val) catch |err| {
-                    freePrimitiveValue(allocator, val);
-                    return err;
-                };
-            }
-        } else if (std.mem.indexOf(u8, sub_trimmed, ":")) |sub_colon| {
-            // A new key starts, so the pending list has to be flushed first.
-            if (list_key != null) try flushPendingList(allocator, &obj, &list_key, &list_items);
-
-            const sub_key_raw = std.mem.trim(u8, sub_trimmed[0..sub_colon], " \t");
-            const sub_key = try allocator.dupe(u8, sub_key_raw);
-            // Released here unless it is handed over to `list_key` or `obj`.
-            var sub_key_owned = true;
-            defer {
-                if (sub_key_owned) allocator.free(sub_key);
-            }
-
-            const sub_value = std.mem.trim(u8, sub_trimmed[sub_colon + 1 ..], " \t");
-            const sub_value_unquoted = unquote(sub_value);
-
-            if (parseBlockIndicator(sub_value)) |style| {
-                // Block scalar: the deeper-indented lines that follow are the
-                // value of this key.
-                const block = try collectBlock(allocator, sub_lines, li + 1, countIndent(sub_line), style);
-                li = if (block.next > 0) block.next - 1 else 0;
-                try putOwned(allocator, &obj, sub_key, .{ .string = block.text });
-                sub_key_owned = false;
-            } else if (sub_value_unquoted.len == 0) {
-                // Empty value: collect the following list items under this key.
-                list_key = sub_key;
-                sub_key_owned = false;
-            } else if (std.mem.indexOf(u8, sub_value_unquoted, "${{") != null) {
-                const template_str = try allocator.dupe(u8, sub_value_unquoted);
-                try putOwned(allocator, &obj, sub_key, .{ .string = template_str });
-                sub_key_owned = false;
-            } else {
-                const val = try parseJsonPrimitive(allocator, sub_value_unquoted);
-                try putOwned(allocator, &obj, sub_key, val);
-                sub_key_owned = false;
-            }
-        }
-    }
-
-    // Flush the list that is still pending.
-    if (list_key) |lk| {
-        if (list_items.items.len > 0) {
-            try flushPendingList(allocator, &obj, &list_key, &list_items);
-        } else {
-            allocator.free(lk);
-            list_key = null;
-        }
-    }
-
-    return obj;
-}
-
-/// Move the pending list into `obj` under the pending key.
-/// The map takes ownership of both the key and the array.
-fn flushPendingList(
-    allocator: std.mem.Allocator,
-    obj: *json.ObjectMap,
-    list_key: *?[]const u8,
-    list_items: *std.array_list.Managed(json.Value),
-) !void {
-    const key = list_key.*.?;
-    const arr = list_items.*;
-    list_key.* = null;
-    list_items.* = std.array_list.Managed(json.Value).init(allocator);
-
-    try putOwned(allocator, obj, key, .{ .array = arr });
 }
 
 /// Insert `value` under `key`, taking ownership of both.
@@ -627,18 +1165,6 @@ fn isBlankLine(line: []const u8) bool {
     return std.mem.trim(u8, line, " \r\t").len == 0;
 }
 
-/// True when at least one sub-line carries content, so that trailing blank or
-/// comment lines do not turn a value-less step into an object.
-fn hasSubstantiveSubLine(lines: []const []const u8) bool {
-    for (lines) |line| {
-        const trimmed = std.mem.trim(u8, line, " \r\t");
-        if (trimmed.len == 0) continue;
-        if (std.mem.startsWith(u8, trimmed, "#")) continue;
-        return true;
-    }
-    return false;
-}
-
 fn countIndent(line: []const u8) usize {
     var count: usize = 0;
     for (line) |c| {
@@ -705,12 +1231,62 @@ fn parseDefaultValue(allocator: std.mem.Allocator, raw: []const u8, arg_type: Ar
     return .{ .string = try allocator.dupe(u8, unquoted) };
 }
 
+/// Resolve a leading anchor or alias on an args property value.
+/// "&name value" declares the anchor and yields "value"; "*name" yields the
+/// scalar the anchor holds. Anything else is returned unchanged. The returned
+/// slice borrows from raw or from the anchor table, so callers must copy it
+/// before the table is released.
+fn argScalar(
+    anchors: *AnchorTable,
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+    line: usize,
+    rep: ?*Report,
+) ![]const u8 {
+    const tok = leadingNodeToken(raw) orelse return raw;
+    switch (tok.kind) {
+        .anchor => {
+            if (tok.rest.len == 0) {
+                emitAt(rep, line, "adapter: anchor '&{s}' in args needs a value on the same line", .{tok.name});
+                return CliError.AdapterLoad;
+            }
+            const stored = try allocator.dupe(u8, unquote(tok.rest));
+            errdefer allocator.free(stored);
+            try anchors.put(tok.name, .{ .string = stored });
+            return tok.rest;
+        },
+        .alias => {
+            if (tok.rest.len != 0) {
+                emitAt(rep, line, "adapter: alias '*{s}' must be the whole value", .{tok.name});
+                return CliError.AdapterLoad;
+            }
+            const stored = anchors.get(tok.name) orelse {
+                emitAt(rep, line, "adapter: unknown alias '*{s}'", .{tok.name});
+                return CliError.AdapterLoad;
+            };
+            return switch (stored) {
+                .string => |text| text,
+                else => {
+                    emitAt(rep, line, "adapter: alias '*{s}' in args must be a scalar", .{tok.name});
+                    return CliError.AdapterLoad;
+                },
+            };
+        },
+    }
+}
+
 /// Parse the captured lines of an `args:` block.
 ///
 /// Two item shapes are accepted, both followed by indented properties:
 ///   map:   `  limit:`
 ///   list:  `  - name: limit`
-fn parseArgsBlock(allocator: std.mem.Allocator, lines: []const []const u8) ![]const ArgDef {
+fn parseArgsBlock(
+    allocator: std.mem.Allocator,
+    lines: []const []const u8,
+    numbers: []const usize,
+    anchors: *AnchorTable,
+    report: ?*Report,
+) ![]const ArgDef {
     var out = std.ArrayList(ArgDef).empty;
     errdefer {
         for (out.items) |arg| freeArgDef(allocator, arg);
@@ -729,7 +1305,7 @@ fn parseArgsBlock(allocator: std.mem.Allocator, lines: []const []const u8) ![]co
                 i += 1;
                 continue;
             }
-            name = unquote(stripComment(kv.?.value));
+            name = unquote(try argScalar(anchors, allocator, stripComment(kv.?.value), numbers[i], report));
         } else if (splitKeyValue(header)) |kv| {
             if (kv.value.len != 0) {
                 i += 1;
@@ -769,31 +1345,44 @@ fn parseArgsBlock(allocator: std.mem.Allocator, lines: []const []const u8) ![]co
 
             if (std.mem.startsWith(u8, trimmed, "- ")) {
                 if (pending_choices) {
-                    const item = unquote(stripComment(std.mem.trim(u8, trimmed[2..], " \t")));
+                    const raw_item = stripComment(std.mem.trim(u8, trimmed[2..], " \t"));
+                    const item = unquote(try argScalar(anchors, allocator, raw_item, numbers[i - 1], report));
                     try choices_list.append(allocator, try allocator.dupe(u8, item));
                 }
                 continue;
             }
 
             const kv = splitKeyValue(trimmed) orelse continue;
+            if (report) |r| {
+                if (!schema.isArgKey(kv.key)) {
+                    r.add(numbers[i - 1], .warning, "unknown args property '{s}'", .{kv.key}) catch {};
+                }
+            }
+            const prop_value = try argScalar(anchors, allocator, stripComment(kv.value), numbers[i - 1], report);
             if (std.mem.eql(u8, kv.key, "type")) {
-                arg.arg_type = ArgType.fromString(unquote(stripComment(kv.value)));
+                arg.arg_type = ArgType.fromString(unquote(prop_value));
+                if (report) |r| {
+                    if (!isKnownArgType(unquote(prop_value))) {
+                        r.add(numbers[i - 1], .warning, "unknown argument type '{s}', using str", .{unquote(prop_value)}) catch {};
+                    }
+                }
             } else if (std.mem.eql(u8, kv.key, "required")) {
-                arg.required = std.mem.eql(u8, stripComment(kv.value), "true");
+                arg.required = std.mem.eql(u8, prop_value, "true");
             } else if (std.mem.eql(u8, kv.key, "positional")) {
-                arg.positional = std.mem.eql(u8, stripComment(kv.value), "true");
+                arg.positional = std.mem.eql(u8, prop_value, "true");
             } else if (std.mem.eql(u8, kv.key, "description")) {
                 if (arg.description) |desc| allocator.free(desc);
-                arg.description = try allocator.dupe(u8, unquote(stripComment(kv.value)));
+                arg.description = try allocator.dupe(u8, unquote(prop_value));
             } else if (std.mem.eql(u8, kv.key, "default")) {
-                default_raw = kv.value;
+                default_raw = prop_value;
             } else if (std.mem.eql(u8, kv.key, "choices")) {
-                const value = stripComment(kv.value);
+                const value = prop_value;
                 if (value.len >= 2 and value[0] == '[' and value[value.len - 1] == ']') {
                     var it = std.mem.splitScalar(u8, value[1 .. value.len - 1], ',');
                     while (it.next()) |raw| {
-                        const item = unquote(stripComment(std.mem.trim(u8, raw, " \t")));
-                        if (item.len == 0) continue;
+                        const trimmed_item = stripComment(std.mem.trim(u8, raw, " \t"));
+                        if (trimmed_item.len == 0) continue;
+                        const item = unquote(try argScalar(anchors, allocator, trimmed_item, numbers[i - 1], report));
                         try choices_list.append(allocator, try allocator.dupe(u8, item));
                     }
                     pending_choices = false;
@@ -945,29 +1534,6 @@ test "parse with multi-line pipeline steps" {
     const map_val = step2.object.get("map").?;
     try std.testing.expect(map_val == .object);
     try std.testing.expect(map_val.object.count() == 2);
-}
-
-/// Release everything a partially built command owns.
-///
-/// `freeCliCommand` cannot be used here because the string fields start out as
-/// empty literals rather than allocations, and freeing those would be invalid.
-fn freePartialCommand(allocator: std.mem.Allocator, cmd: CliCommand) void {
-    if (cmd.site.len != 0) allocator.free(cmd.site);
-    if (cmd.name.len != 0) allocator.free(cmd.name);
-    if (cmd.description.len != 0) allocator.free(cmd.description);
-    if (cmd.domain) |d| allocator.free(d);
-    switch (cmd.navigate_before) {
-        .url => |u| allocator.free(u),
-        .bool => {},
-    }
-    for (cmd.columns) |col| allocator.free(col);
-    allocator.free(cmd.columns);
-    for (cmd.args) |arg| freeArgDef(allocator, arg);
-    allocator.free(cmd.args);
-    if (cmd.pipeline) |pipeline| {
-        for (pipeline) |step| @import("core").freeJsonValue(allocator, step);
-        allocator.free(pipeline);
-    }
 }
 
 test "malformed adapter does not leak memory" {
@@ -1329,4 +1895,300 @@ test "type comment does not leak into the argument type" {
     try std.testing.expectEqual(ArgType.str, cmd.args[0].arg_type);
     try std.testing.expect(cmd.args[0].default.? == .string);
     try std.testing.expectEqualStrings("01", cmd.args[0].default.?.string);
+}
+
+test "nested mapping under a step key stays nested" {
+    const yaml =
+        \\site: test
+        \\name: nested
+        \\description: Nested mapping
+        \\strategy: public
+        \\pipeline:
+        \\  - fetch:
+        \\      url: https://example.com
+        \\      params:
+        \\        page: 2
+        \\        q: zig
+        \\columns: [a]
+    ;
+
+    const cmd = try parseYamlAdapter(std.testing.allocator, yaml);
+    defer @import("core").freeCliCommand(std.testing.allocator, cmd);
+
+    const fetch = cmd.pipeline.?[0].object.get("fetch").?.object;
+    const params = fetch.get("params").?;
+    try std.testing.expect(params == .object);
+    try std.testing.expectEqual(@as(i64, 2), params.object.get("page").?.integer);
+    try std.testing.expectEqualStrings("zig", params.object.get("q").?.string);
+    // The nested keys must not leak into the step object.
+    try std.testing.expect(fetch.get("page") == null);
+}
+
+test "anchor and alias share a mapping between steps" {
+    const yaml =
+        \\site: test
+        \\name: anchors
+        \\description: Anchors
+        \\strategy: public
+        \\pipeline:
+        \\  - fetch:
+        \\      url: https://example.com/one
+        \\      params: &p
+        \\        a: 1
+        \\        b: two
+        \\  - fetch:
+        \\      url: https://example.com/two
+        \\      params: *p
+        \\columns: [a]
+    ;
+
+    const cmd = try parseYamlAdapter(std.testing.allocator, yaml);
+    defer @import("core").freeCliCommand(std.testing.allocator, cmd);
+
+    const first = cmd.pipeline.?[0].object.get("fetch").?.object.get("params").?;
+    const second = cmd.pipeline.?[1].object.get("fetch").?.object.get("params").?;
+    try std.testing.expect(first == .object and second == .object);
+    try std.testing.expectEqual(@as(i64, 1), second.object.get("a").?.integer);
+    try std.testing.expectEqualStrings("two", second.object.get("b").?.string);
+    // An alias is a copy, so the two steps own separate strings.
+    try std.testing.expect(first.object.get("b").?.string.ptr != second.object.get("b").?.string.ptr);
+}
+
+test "merge key adds anchored entries and keeps explicit keys" {
+    const yaml =
+        \\site: test
+        \\name: merge
+        \\description: Merge key
+        \\strategy: public
+        \\pipeline:
+        \\  - fetch:
+        \\      url: https://example.com
+        \\      headers: &h
+        \\        accept: application/json
+        \\        x-mode: default
+        \\  - fetch:
+        \\      url: https://example.com/2
+        \\      <<: *h
+        \\      x-mode: override
+        \\columns: [a]
+    ;
+
+    const cmd = try parseYamlAdapter(std.testing.allocator, yaml);
+    defer @import("core").freeCliCommand(std.testing.allocator, cmd);
+
+    const merged = cmd.pipeline.?[1].object.get("fetch").?.object;
+    try std.testing.expectEqualStrings("application/json", merged.get("accept").?.string);
+    try std.testing.expectEqualStrings("override", merged.get("x-mode").?.string);
+}
+
+test "merge key accepts a sequence of aliases" {
+    const yaml =
+        \\site: test
+        \\name: merge-seq
+        \\description: Merge sequence
+        \\strategy: public
+        \\pipeline:
+        \\  - map: &first
+        \\      a: 1
+        \\  - map: &second
+        \\      b: 2
+        \\  - map:
+        \\      <<: [*first, *second]
+        \\columns: [a]
+    ;
+
+    const cmd = try parseYamlAdapter(std.testing.allocator, yaml);
+    defer @import("core").freeCliCommand(std.testing.allocator, cmd);
+
+    const merged = cmd.pipeline.?[2].object.get("map").?.object;
+    try std.testing.expectEqual(@as(i64, 1), merged.get("a").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), merged.get("b").?.integer);
+}
+
+test "top-level anchor block can be merged into a step" {
+    const yaml =
+        \\site: test
+        \\name: top-anchor
+        \\description: Top level anchor
+        \\strategy: public
+        \\defaults: &d
+        \\  accept: application/json
+        \\pipeline:
+        \\  - fetch:
+        \\      url: https://example.com
+        \\      <<: *d
+        \\columns: [a]
+    ;
+
+    const cmd = try parseYamlAdapter(std.testing.allocator, yaml);
+    defer @import("core").freeCliCommand(std.testing.allocator, cmd);
+
+    const fetch = cmd.pipeline.?[0].object.get("fetch").?.object;
+    try std.testing.expectEqualStrings("application/json", fetch.get("accept").?.string);
+}
+
+test "scalar anchor is reusable through an alias" {
+    const yaml =
+        \\site: test
+        \\name: scalar-anchor
+        \\description: Scalar anchor
+        \\strategy: public
+        \\pipeline:
+        \\  - fetch:
+        \\      url: &u https://example.com
+        \\  - fetch:
+        \\      url: *u
+        \\columns: [a]
+    ;
+
+    const cmd = try parseYamlAdapter(std.testing.allocator, yaml);
+    defer @import("core").freeCliCommand(std.testing.allocator, cmd);
+
+    try std.testing.expectEqualStrings(
+        "https://example.com",
+        cmd.pipeline.?[1].object.get("fetch").?.object.get("url").?.string,
+    );
+}
+
+test "alias to a sequence keeps the items" {
+    const yaml =
+        \\site: test
+        \\name: seq-alias
+        \\description: Sequence alias
+        \\strategy: public
+        \\pipeline:
+        \\  - select: &s
+        \\      - title
+        \\      - score
+        \\  - map:
+        \\      fields: *s
+        \\columns: [a]
+    ;
+
+    const cmd = try parseYamlAdapter(std.testing.allocator, yaml);
+    defer @import("core").freeCliCommand(std.testing.allocator, cmd);
+
+    const fields = cmd.pipeline.?[1].object.get("map").?.object.get("fields").?;
+    try std.testing.expect(fields == .array);
+    try std.testing.expectEqual(@as(usize, 2), fields.array.items.len);
+    try std.testing.expectEqualStrings("title", fields.array.items[0].string);
+}
+
+test "unknown alias fails the adapter without leaking" {
+    const yaml =
+        \\site: test
+        \\name: bad-alias
+        \\description: Unknown alias
+        \\strategy: public
+        \\pipeline:
+        \\  - fetch:
+        \\      url: https://example.com
+        \\      params: *missing
+        \\columns: [a]
+    ;
+
+    try std.testing.expectError(
+        CliError.AdapterLoad,
+        parseYamlAdapter(std.testing.allocator, yaml),
+    );
+}
+
+test "list item with a url stays a scalar" {
+    const yaml =
+        \\site: test
+        \\name: url-item
+        \\description: URL list item
+        \\strategy: public
+        \\pipeline:
+        \\  - fetch:
+        \\      url: https://example.com
+        \\      urls:
+        \\        - https://example.com/a
+        \\        - "Accept: application/json"
+        \\columns: [a]
+    ;
+
+    const cmd = try parseYamlAdapter(std.testing.allocator, yaml);
+    defer @import("core").freeCliCommand(std.testing.allocator, cmd);
+
+    const urls = cmd.pipeline.?[0].object.get("fetch").?.object.get("urls").?;
+    try std.testing.expect(urls == .array);
+    try std.testing.expectEqual(@as(usize, 2), urls.array.items.len);
+    try std.testing.expectEqualStrings("https://example.com/a", urls.array.items[0].string);
+    try std.testing.expectEqualStrings("Accept: application/json", urls.array.items[1].string);
+}
+
+test "args properties resolve anchors and aliases" {
+    const yaml =
+        \\site: test
+        \\name: args-anchors
+        \\description: Args anchors
+        \\strategy: public
+        \\args:
+        \\  - name: limit
+        \\    type: &int_type int
+        \\    default: 20
+        \\  - name: offset
+        \\    type: *int_type
+        \\    description: &desc Offset into the list
+        \\  - name: sort
+        \\    type: str
+        \\    choices: [relevance, date]
+        \\    description: *desc
+        \\columns: [a]
+    ;
+
+    const cmd = try parseYamlAdapter(std.testing.allocator, yaml);
+    defer @import("core").freeCliCommand(std.testing.allocator, cmd);
+
+    try std.testing.expectEqual(@as(usize, 3), cmd.args.len);
+    try std.testing.expectEqual(ArgType.int, cmd.args[1].arg_type);
+    try std.testing.expectEqualStrings("Offset into the list", cmd.args[2].description.?);
+    try std.testing.expectEqual(@as(i64, 20), cmd.args[0].default.?.integer);
+}
+
+test "args can alias a top-level anchor and anchor a choice" {
+    const yaml =
+        \\site: test
+        \\name: args-top-anchor
+        \\description: Args alias to a top level anchor
+        \\strategy: public
+        \\defaults: &kind int
+        \\args:
+        \\  limit:
+        \\    type: *kind
+        \\    default: 5
+        \\  sort:
+        \\    type: str
+        \\    choices:
+        \\      - &first relevance
+        \\      - *first
+        \\columns: [a]
+    ;
+
+    const cmd = try parseYamlAdapter(std.testing.allocator, yaml);
+    defer @import("core").freeCliCommand(std.testing.allocator, cmd);
+
+    try std.testing.expectEqual(ArgType.int, cmd.args[0].arg_type);
+    try std.testing.expectEqual(@as(usize, 2), cmd.args[1].choices.?.len);
+    try std.testing.expectEqualStrings("relevance", cmd.args[1].choices.?[0]);
+    try std.testing.expectEqualStrings("relevance", cmd.args[1].choices.?[1]);
+}
+
+test "unknown alias in args fails the adapter without leaking" {
+    const yaml =
+        \\site: test
+        \\name: args-bad-alias
+        \\description: Unknown alias in args
+        \\strategy: public
+        \\args:
+        \\  limit:
+        \\    type: *missing
+        \\columns: [a]
+    ;
+
+    try std.testing.expectError(
+        CliError.AdapterLoad,
+        parseYamlAdapter(std.testing.allocator, yaml),
+    );
 }

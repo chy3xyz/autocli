@@ -6,7 +6,7 @@ description: Send a prompt and wait for the Doubao response
 domain: www.doubao.com
 strategy: cookie
 browser: true
-timeoutSeconds: 180
+timeout_seconds: 180
 
 args:
   text:

@@ -13,7 +13,8 @@ TEST_MODE="${1:-autocli}"
 
 case "$TEST_MODE" in
     autocli|rs)
-        BINARIES=("./target/release/autocli")
+        # The Zig rewrite builds to zig-out/bin/autocli (see build.zig).
+        BINARIES=("./zig-out/bin/autocli")
         LABELS=("autocli")
         ;;
     opencli|original)
@@ -21,7 +22,7 @@ case "$TEST_MODE" in
         LABELS=("opencli")
         ;;
     both|compare)
-        BINARIES=("./target/release/autocli" "opencli")
+        BINARIES=("./zig-out/bin/autocli" "opencli")
         LABELS=("autocli" "opencli")
         ;;
     *)

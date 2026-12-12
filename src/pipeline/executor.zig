@@ -76,10 +76,24 @@ pub fn cloneJsonValue(allocator: std.mem.Allocator, val: json.Value) !json.Value
     }
 }
 
+/// Step the pipeline stopped at, filled in by `executePipeline` when the caller
+/// passes a slot. `name` borrows from the pipeline, so it stays valid as long
+/// as the pipeline does.
+pub const FailedStep = struct {
+    index: usize = 0,
+    name: []const u8 = "",
+};
+
 pub const PipelineOptions = struct {
     timeout_ms: u64 = DEFAULT_TIMEOUT_MS,
     step_mode: bool = false,
+    /// Optional slot for the step that failed.
+    failed_step: ?*FailedStep = null,
 };
+
+fn recordFailure(options: PipelineOptions, index: usize, name: []const u8) void {
+    if (options.failed_step) |slot| slot.* = .{ .index = index, .name = name };
+}
 
 /// Execution metrics collected during a pipeline run.
 pub const ExecutionMetrics = struct {
@@ -149,11 +163,13 @@ pub fn executePipeline(
 
         if (step != .object) {
             std.log.warn("pipeline: step {d} not an object", .{step_idx});
+            recordFailure(options, step_idx, "");
             return CliError.Pipeline;
         }
 
         if (step.object.count() != 1) {
             std.log.warn("pipeline: step {d} has {d} keys", .{ step_idx, step.object.count() });
+            recordFailure(options, step_idx, "");
             return CliError.Pipeline;
         }
 
@@ -177,6 +193,7 @@ pub fn executePipeline(
 
         const handler = registry.get(step_name) orelse {
             std.log.warn("pipeline: unknown step '{s}'", .{step_name});
+            recordFailure(options, step_idx, step_name);
             return CliError.Pipeline;
         };
 
@@ -199,12 +216,14 @@ pub fn executePipeline(
                     last_error = err;
                     step_retries = attempt + 1;
                 } else {
+                    recordFailure(options, step_idx, step_name);
                     return err;
                 }
             }
         }
 
         if (last_error) |err| {
+            recordFailure(options, step_idx, step_name);
             return err;
         }
 
@@ -312,4 +331,36 @@ fn promptStep(io: std.Io, step_idx: usize, step_name: []const u8, data: json.Val
         return promptStep(io, step_idx, step_name, data);
     }
     return true;
+}
+
+test "executePipeline records the step that failed" {
+    const gpa = std.testing.allocator;
+    var registry = StepRegistry.init(gpa);
+    defer registry.deinit();
+
+    var steps = std.array_list.Managed(json.Value).init(gpa);
+    defer steps.deinit();
+    try steps.append(.{ .object = blk: {
+        var obj = try json.ObjectMap.init(gpa, &.{}, &.{});
+        try obj.put(gpa, try gpa.dupe(u8, "frobnicate"), .{ .integer = 1 });
+        break :blk obj;
+    } });
+
+    var failed: FailedStep = .{};
+    const args = std.StringHashMap(json.Value).init(gpa);
+    const result = executePipeline(
+        gpa,
+        std.Io.Threaded.global_single_threaded.io(),
+        null,
+        steps.items,
+        args,
+        &registry,
+        .{ .failed_step = &failed },
+        null,
+    );
+    try std.testing.expectError(CliError.Pipeline, result);
+    try std.testing.expectEqual(@as(usize, 0), failed.index);
+    try std.testing.expectEqualStrings("frobnicate", failed.name);
+
+    for (steps.items) |step| freeJsonValue(gpa, step);
 }

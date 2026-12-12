@@ -6,7 +6,7 @@ description: "小红书最近笔记批量摘要 (列表 + 单篇关键数据汇�
 domain: creator.xiaohongshu.com
 strategy: cookie
 browser: true
-timeout: 180
+timeout_seconds: 180
 
 args:
   limit:

@@ -5,13 +5,36 @@ const builtin = @import("builtin");
 /// Keep in sync with `.minimum_zig_version` in build.zig.zon.
 const minimum_zig_version = .{ .major = 0, .minor = 17, .patch = 1 };
 
+/// Default version, kept in sync with `.version` in build.zig.zon.
+const package_version = "0.1.0";
+
+/// Write src/version.zig with the version string the binary reports.
+fn generateVersionFile(b: *std.Build, version: []const u8) !void {
+    const io = b.graph.io;
+    const output_path = "src/version.zig";
+    const code = try std.fmt.allocPrint(b.allocator, "pub const version_string = \"{s}\";\n", .{version});
+    defer b.allocator.free(code);
+    const file = try std.Io.Dir.cwd().createFile(io, output_path, .{});
+    defer file.close(io);
+    try file.writeStreamingAll(io, code);
+}
+
 pub fn build(b: *std.Build) void {
     checkZigVersion();
 
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // Generate builtin adapters file before compiling
+    // Single source of truth for the version string: -Dversion overrides it,
+    // otherwise build.zig.zon's `.version` is used. scripts/build-release.sh
+    // passes the release version through here.
+    const version = b.option([]const u8, "version", "Version string embedded in the binary") orelse package_version;
+
+    // Generate the version file and the builtin adapters file before compiling
+    generateVersionFile(b, version) catch |err| {
+        std.log.err("Failed to generate version file: {s}", .{@errorName(err)});
+        std.process.exit(1);
+    };
     generateBuiltinAdapters(b) catch |err| {
         std.log.err("Failed to generate builtin adapters: {s}", .{@errorName(err)});
         std.process.exit(1);
@@ -22,6 +45,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/core/mod.zig"),
         .target = target,
         .optimize = optimize,
+        // std.posix.system (libc layer) is only exposed when libc is linked.
+        // fetch.zig's connect watchdog needs it on every platform.
+        .link_libc = true,
     });
 
     // Pipeline 模块（依赖 core）
@@ -29,6 +55,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/pipeline/mod.zig"),
         .target = target,
         .optimize = optimize,
+        // std.posix.system (libc layer) is only exposed when libc is linked.
+        // fetch.zig's connect watchdog needs it on every platform.
+        .link_libc = true,
     });
     pipeline_mod.addImport("core", core_mod);
 
@@ -37,6 +66,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/output/mod.zig"),
         .target = target,
         .optimize = optimize,
+        // std.posix.system (libc layer) is only exposed when libc is linked.
+        // fetch.zig's connect watchdog needs it on every platform.
+        .link_libc = true,
     });
     output_mod.addImport("core", core_mod);
 
@@ -45,6 +77,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
+        // std.posix.system (libc layer) is only exposed when libc is linked.
+        // fetch.zig's connect watchdog needs it on every platform.
+        .link_libc = true,
     });
     exe_mod.addImport("core", core_mod);
     exe_mod.addImport("pipeline", pipeline_mod);
@@ -54,6 +89,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/discovery/mod.zig"),
         .target = target,
         .optimize = optimize,
+        // std.posix.system (libc layer) is only exposed when libc is linked.
+        // fetch.zig's connect watchdog needs it on every platform.
+        .link_libc = true,
     });
     discovery_mod.addImport("core", core_mod);
     exe_mod.addImport("discovery", discovery_mod);
@@ -62,6 +100,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/external/mod.zig"),
         .target = target,
         .optimize = optimize,
+        // std.posix.system (libc layer) is only exposed when libc is linked.
+        // fetch.zig's connect watchdog needs it on every platform.
+        .link_libc = true,
     });
     external_mod.addImport("core", core_mod);
     exe_mod.addImport("external", external_mod);
@@ -70,6 +111,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/browser/mod.zig"),
         .target = target,
         .optimize = optimize,
+        // std.posix.system (libc layer) is only exposed when libc is linked.
+        // fetch.zig's connect watchdog needs it on every platform.
+        .link_libc = true,
     });
     browser_mod.addImport("core", core_mod);
     exe_mod.addImport("browser", browser_mod);
@@ -78,22 +122,42 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/ai/mod.zig"),
         .target = target,
         .optimize = optimize,
+        // std.posix.system (libc layer) is only exposed when libc is linked.
+        // fetch.zig's connect watchdog needs it on every platform.
+        .link_libc = true,
     });
     ai_mod.addImport("core", core_mod);
     ai_mod.addImport("browser", browser_mod);
     ai_mod.addImport("pipeline", pipeline_mod);
+    // Version string generated by generateVersionFile above. Registered as a
+    // named module so the ai module can import it without owning the file.
+    const version_mod = b.createModule(.{
+        .root_source_file = b.path("src/version.zig"),
+        .target = target,
+        .optimize = optimize,
+        // std.posix.system (libc layer) is only exposed when libc is linked.
+        // fetch.zig's connect watchdog needs it on every platform.
+        .link_libc = true,
+    });
+    ai_mod.addImport("version", version_mod);
+    exe_mod.addImport("version", version_mod);
     exe_mod.addImport("ai", ai_mod);
     // CLI 模块（依赖 core + external + ai + discovery）
     const cli_mod = b.createModule(.{
         .root_source_file = b.path("src/cli/mod.zig"),
         .target = target,
         .optimize = optimize,
+        // std.posix.system (libc layer) is only exposed when libc is linked.
+        // fetch.zig's connect watchdog needs it on every platform.
+        .link_libc = true,
     });
     cli_mod.addImport("core", core_mod);
     cli_mod.addImport("external", external_mod);
     cli_mod.addImport("ai", ai_mod);
     cli_mod.addImport("discovery", discovery_mod);
     cli_mod.addImport("browser", browser_mod);
+    // validate lints template expressions with the pipeline template engine.
+    cli_mod.addImport("pipeline", pipeline_mod);
     exe_mod.addImport("cli", cli_mod);
 
     const exe = b.addExecutable(.{
@@ -109,6 +173,13 @@ pub fn build(b: *std.Build) void {
     // b.args was removed in Zig 0.17; use addArgs on the run step directly if needed
     const run_step = b.step("run", "Run the app");
     run_step.dependOn(&run_cmd.step);
+
+    // Lint every adapter under adapters/ with the binary itself.
+    const validate_cmd = b.addRunArtifact(exe);
+    validate_cmd.step.dependOn(b.getInstallStep());
+    validate_cmd.addArgs(&.{ "validate", "adapters" });
+    const validate_step = b.step("validate", "Lint every adapter under adapters/");
+    validate_step.dependOn(&validate_cmd.step);
 
     // Tests
     const test_step = b.step("test", "Run unit tests");
@@ -142,6 +213,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/output/output_tests.zig"),
         .target = target,
         .optimize = optimize,
+        // std.posix.system (libc layer) is only exposed when libc is linked.
+        // fetch.zig's connect watchdog needs it on every platform.
+        .link_libc = true,
     });
     output_render_tests_mod.addImport("mod", output_mod);
     output_render_tests_mod.addImport("core", core_mod);
@@ -155,6 +229,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/cli/i18n.zig"),
         .target = target,
         .optimize = optimize,
+        // std.posix.system (libc layer) is only exposed when libc is linked.
+        // fetch.zig's connect watchdog needs it on every platform.
+        .link_libc = true,
     });
     const i18n_tests = b.addTest(.{
         .name = "i18n_tests",
@@ -184,6 +261,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/core/security.zig"),
         .target = target,
         .optimize = optimize,
+        // std.posix.system (libc layer) is only exposed when libc is linked.
+        // fetch.zig's connect watchdog needs it on every platform.
+        .link_libc = true,
     });
     const security_tests = b.addTest(.{
         .name = "security_tests",
@@ -197,8 +277,14 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/ai/ai_tests.zig"),
         .target = target,
         .optimize = optimize,
+        // std.posix.system (libc layer) is only exposed when libc is linked.
+        // fetch.zig's connect watchdog needs it on every platform.
+        .link_libc = true,
     });
     ai_tests_mod.addImport("config", ai_mod);
+    // ai_tests.zig imports config.zig by path, so config.zig compiles inside this
+    // module and needs the generated version module itself.
+    ai_tests_mod.addImport("version", version_mod);
     const ai_tests = b.addTest(.{
         .name = "ai_tests",
         .root_module = ai_tests_mod,
@@ -206,11 +292,33 @@ pub fn build(b: *std.Build) void {
     const run_ai_tests = b.addRunArtifact(ai_tests);
     test_step.dependOn(&run_ai_tests.step);
 
+    // CLI 模块测试（validate / new / schema 的纯函数）
+    const cli_tests_mod = b.createModule(.{
+        .root_source_file = b.path("src/cli/commands.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    cli_tests_mod.addImport("core", core_mod);
+    cli_tests_mod.addImport("ai", ai_mod);
+    cli_tests_mod.addImport("browser", browser_mod);
+    cli_tests_mod.addImport("discovery", discovery_mod);
+    cli_tests_mod.addImport("pipeline", pipeline_mod);
+    const cli_tests = b.addTest(.{
+        .name = "cli_tests",
+        .root_module = cli_tests_mod,
+    });
+    const run_cli_tests = b.addRunArtifact(cli_tests);
+    test_step.dependOn(&run_cli_tests.step);
+
     // Integration tests (pipeline + browser + core)
     const integration_tests_mod = b.createModule(.{
         .root_source_file = b.path("src/tests/integration.zig"),
         .target = target,
         .optimize = optimize,
+        // std.posix.system (libc layer) is only exposed when libc is linked.
+        // fetch.zig's connect watchdog needs it on every platform.
+        .link_libc = true,
     });
     integration_tests_mod.addImport("core", core_mod);
     integration_tests_mod.addImport("pipeline", pipeline_mod);
@@ -228,6 +336,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/tests/yaml_fuzz.zig"),
         .target = target,
         .optimize = optimize,
+        // std.posix.system (libc layer) is only exposed when libc is linked.
+        // fetch.zig's connect watchdog needs it on every platform.
+        .link_libc = true,
     });
     yaml_fuzz_mod.addImport("core", core_mod);
     yaml_fuzz_mod.addImport("discovery", discovery_mod);
@@ -243,6 +354,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/tests/http_compat.zig"),
         .target = target,
         .optimize = optimize,
+        // std.posix.system (libc layer) is only exposed when libc is linked.
+        // fetch.zig's connect watchdog needs it on every platform.
+        .link_libc = true,
     });
     http_compat_mod.addImport("core", core_mod);
     const http_compat_tests = b.addTest(.{

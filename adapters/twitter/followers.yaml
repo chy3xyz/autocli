@@ -41,8 +41,7 @@ pipeline:
 
   # Step 4: Install interceptor for Followers API
   - intercept:
-      pattern: Followers
-      collect: false
+      url_pattern: Followers
 
   # Step 5: Click the followers link (SPA navigation, preserves interceptor)
   - evaluate: |

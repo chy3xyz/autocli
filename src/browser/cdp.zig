@@ -440,7 +440,32 @@ pub fn discoverCdpWsUrl(allocator: std.mem.Allocator, io: std.Io) ![]const u8 {
     return discoverCdpWsUrlAt(allocator, io, "http://127.0.0.1:9222/json/list");
 }
 
+/// Cheap TCP reachability check for a CDP discovery URL's host:port.
+/// Returns false when the address cannot be parsed or the connect fails,
+/// which keeps std.http.Client's cancel-path unreachable out of reach.
+fn cdpPortReachable(io: std.Io, list_url: []const u8) bool {
+    const uri = std.Uri.parse(list_url) catch return false;
+    const host = uri.host orelse return false;
+    const host_text = switch (host) {
+        .raw => |h| h,
+        .percent_encoded => |h| h,
+    };
+    const default_port: u16 = if (std.mem.eql(u8, uri.scheme, "https")) 443 else 80;
+    const port = uri.port orelse default_port;
+    const addr = std.Io.net.IpAddress.parse(host_text, port) catch return false;
+    var a = addr;
+    const stream = a.connect(io, .{ .mode = .stream, .protocol = .tcp }) catch return false;
+    stream.close(io);
+    return true;
+}
+
 fn discoverCdpWsUrlAt(allocator: std.mem.Allocator, io: std.Io, list_url: []const u8) ![]const u8 {
+    // Probe the CDP port with a plain TCP connect before issuing the HTTP
+    // request. When nothing listens, std.http.Client's HostName.connect can
+    // hit an internal unreachable on the cancel path, which aborts the whole
+    // process; a cheap pre-check keeps that path out of reach.
+    if (!cdpPortReachable(io, list_url)) return error.CdpNotAvailable;
+
     const http_util = @import("core").http_util;
     var zero_attempt: u32 = 0;
     var log_state = http_util.HttpLogState{
@@ -462,7 +487,13 @@ fn discoverCdpWsUrlAt(allocator: std.mem.Allocator, io: std.Io, list_url: []cons
         else => return error.CdpNotAvailable,
     };
     defer req.deinit();
-    try req.sendBodiless();
+    // sendBodiless can fail mid-flush; the Request still holds a pooled
+    // connection, and Client.deinit asserts the pool is empty. Release it
+    // explicitly before returning so the client can deinit cleanly.
+    req.sendBodiless() catch {
+        req.deinit();
+        return error.CdpNotAvailable;
+    };
 
     var redirect_buf: [4096]u8 = undefined;
     var response = try req.receiveHead(&redirect_buf);

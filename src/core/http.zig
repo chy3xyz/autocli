@@ -1,8 +1,13 @@
 const std = @import("std");
+const probe = @import("probe.zig");
 
 /// Perform an HTTP request with options (accept_encoding, extra_headers, etc).
-/// Delegates to client.request() which handles TLS CA bundle initialization.
-/// The returned Request must have deinit() called on it.
+///
+/// timeout_ms bounds the connect: std.http.Client has no connect timeout of
+/// its own, so the request is opened on a connection the probe in probe.zig
+/// already validated. A route that never answers therefore fails with
+/// error.Timeout instead of parking the caller. The returned Request must
+/// have deinit() called on it.
 pub fn requestWithTimeout(
     client: *std.http.Client,
     method: std.http.Method,
@@ -10,8 +15,7 @@ pub fn requestWithTimeout(
     options: std.http.Client.RequestOptions,
     timeout_ms: u32,
 ) std.http.Client.RequestError!std.http.Client.Request {
-    _ = timeout_ms;
-    return client.request(method, uri, options) catch |err| return err;
+    return probe.requestProbed(client, method, uri, options, timeout_ms, null);
 }
 
 // ---------------------------------------------------------------------------

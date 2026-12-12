@@ -30,11 +30,31 @@ const errorIcon = core.errorIcon;
 const errorCode = core.errorCode;
 const castToCliError = core.castToCliError;
 const extCli = @import("cli/external.zig");
+const version_string = @import("version").version_string;
+const JsonArray = std.array_list.Managed(json.Value);
 const BrowserBridge = @import("browser").BrowserBridge;
 const Daemon = @import("browser").Daemon;
 const SandboxPage = @import("browser").SandboxPage;
 
 var shutdown_requested = false;
+
+/// Write bytes to a stream, treating a closed downstream pipe (SIGPIPE) as a
+/// silent success. `autocli list | head` closes stdout early; reporting that
+/// as an error stack would be noise, so the process just exits 0 like a
+/// well-behaved Unix filter.
+fn writeOut(io: std.Io, stream: std.Io.File, bytes: []const u8) !void {
+    stream.writeStreamingAll(io, bytes) catch |err| {
+        if (err == error.BrokenPipe) return;
+        return err;
+    };
+}
+
+fn writeErr(io: std.Io, bytes: []const u8) !void {
+    std.Io.File.stderr().writeStreamingAll(io, bytes) catch |err| {
+        if (err == error.BrokenPipe) return;
+        return err;
+    };
+}
 
 /// The running daemon, published so the signal handler can ask it to stop.
 /// Signal handlers may only touch atomics and async-signal-safe calls, so
@@ -101,6 +121,10 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const environ_map = init.environ_map;
 
+    // Registered first, so it runs last: a reported failure becomes the exit
+    // status only after every other cleanup has run.
+    defer if (pending_exit_code != 0) std.process.exit(pending_exit_code);
+
     setupSignalHandlers();
 
     // Windows command lines are WTF-16. The iterator yields WTF-8 on every OS.
@@ -113,6 +137,11 @@ pub fn main(init: std.process.Init) !void {
         if (count >= 16) break;
         args_list[count] = arg;
         count += 1;
+    }
+
+    // A bare --json anywhere asks for machine-readable failures too.
+    for (args_list[0..count]) |arg| {
+        if (std.mem.eql(u8, arg, "--json")) error_as_json = true;
     }
 
     // Check for daemon mode before normal arg parsing
@@ -128,7 +157,11 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    var args = try parseArgs(gpa, args_list[0..count]);
+    var args = parseArgs(gpa, args_list[0..count]) catch |err| {
+        // A malformed flag must read like every other failure, not like a crash.
+        try printError(io, gpa, err, "invalid arguments");
+        return;
+    };
     defer {
         var it = args.extra_args.iterator();
         while (it.next()) |entry| {
@@ -194,6 +227,33 @@ pub fn main(init: std.process.Init) !void {
         try runBuiltin(io, .read, args, gpa, builtin_ctx);
         return;
     }
+    if (std.mem.eql(u8, args.site.?, "validate")) {
+        try runBuiltin(io, .validate, args, gpa, builtin_ctx);
+        return;
+    }
+    if (std.mem.eql(u8, args.site.?, "new")) {
+        try runBuiltin(io, .new, args, gpa, builtin_ctx);
+        return;
+    }
+    if (std.mem.eql(u8, args.site.?, "describe")) {
+        try runBuiltin(io, .describe, args, gpa, builtin_ctx);
+        return;
+    }
+    if (std.mem.eql(u8, args.site.?, "find")) {
+        try runBuiltin(io, .find, args, gpa, builtin_ctx);
+        return;
+    }
+    if (std.mem.eql(u8, args.site.?, "schema")) {
+        try runBuiltin(io, .schema, args, gpa, builtin_ctx);
+        return;
+    }
+    if (std.mem.eql(u8, args.site.?, "explore")) {
+        runExplore(io, gpa, args, environ_map) catch |err| {
+            try printError(io, gpa, err, "explore failed");
+            std.process.exit(1);
+        };
+        return;
+    }
 
     // Check for external CLI passthrough (gh, docker, kubectl, etc.)
     {
@@ -210,6 +270,102 @@ pub fn main(init: std.process.Init) !void {
         try printError(io, gpa, err, "command execution failed");
         std.process.exit(1);
     };
+}
+
+/// `autocli explore <url>` — probe a site without an adapter and report the
+/// endpoints and capabilities found. Works offline against the page's own
+/// network traffic; no autocli.ai token required.
+fn runExplore(io: std.Io, gpa: std.mem.Allocator, args: CliArgs, environ_map: *const std.process.Environ.Map) !void {
+    const url = args.command orelse {
+        try writeOut(io, std.Io.File.stdout(), "Usage: autocli explore <url> [--format json]\n");
+        return;
+    };
+
+    const ai_mod = @import("ai");
+    const timeout_s = core.env.seconds(environ_map, &core.env.explore_timeout_names, 120);
+
+    // Explore needs a live page: try the daemon bridge, fall back to sandbox.
+    var maybe_page: ?IPage = null;
+    var sandbox_storage: ?SandboxPage = null;
+    defer if (maybe_page) |page| {
+        page.close() catch |err| {
+            std.log.warn("page.close failed: {s}", .{@errorName(err)});
+        };
+    };
+
+    var bridge = BrowserBridge.init(gpa, io, getDaemonPort(environ_map));
+    bridge.connect_timeout_ms = core.env.secondsToMs(environ_map, &core.env.connect_timeout_names, 30);
+    bridge.cdp_endpoint = core.env.first(environ_map, &core.env.cdp_endpoint_names);
+    maybe_page = bridge.connect() catch |err| {
+        std.log.warn("browser bridge unavailable ({s}); falling back to sandbox page", .{@errorName(err)});
+        sandbox_storage = SandboxPage.init(gpa, io);
+        maybe_page = sandbox_storage.?.makeIPage();
+        return CliError.BrowserConnect;
+    };
+
+    var manifest = try ai_mod.explore_mod.explore(gpa, io, maybe_page, url, .{ .timeout = timeout_s });
+    defer manifest.deinit(gpa);
+
+    const stdout = std.Io.File.stdout();
+    if (std.mem.eql(u8, args.format, "json")) {
+        var obj = json.ObjectMap.empty;
+        defer obj.deinit(gpa);
+        try obj.put(gpa, "url", json.Value{ .string = manifest.url });
+        if (manifest.title) |t| try obj.put(gpa, "title", json.Value{ .string = t });
+        var endpoint_list = JsonArray.init(gpa);
+        defer endpoint_list.deinit();
+        for (manifest.endpoints) |ep| {
+            var ep_obj = json.ObjectMap.empty;
+            defer ep_obj.deinit(gpa);
+            try ep_obj.put(gpa, "url", json.Value{ .string = ep.url });
+            try ep_obj.put(gpa, "method", json.Value{ .string = ep.method });
+            try ep_obj.put(gpa, "score", json.Value{ .integer = ep.score });
+            try endpoint_list.append(json.Value{ .object = ep_obj });
+        }
+        try obj.put(gpa, "endpoints", json.Value{ .array = endpoint_list });
+        const rendered = try json.Stringify.valueAlloc(gpa, json.Value{ .object = obj }, .{ .whitespace = .indent_2 });
+        defer gpa.free(rendered);
+        try writeOut(io, stdout, rendered);
+        try writeOut(io, stdout, "\n");
+        return;
+    }
+
+    {
+        const line = try std.fmt.allocPrint(gpa, "Site: {s}\n", .{manifest.url});
+        defer gpa.free(line);
+        try writeOut(io, stdout, line);
+    }
+    if (manifest.title) |t| {
+        const line = try std.fmt.allocPrint(gpa, "Title: {s}\n", .{t});
+        defer gpa.free(line);
+        try writeOut(io, stdout, line);
+    }
+    {
+        const line = try std.fmt.allocPrint(gpa, "Endpoints discovered: {d}\n", .{manifest.endpoints.len});
+        defer gpa.free(line);
+        try writeOut(io, stdout, line);
+    }
+    for (manifest.endpoints) |ep| {
+        const line = try std.fmt.allocPrint(gpa, "  {s} {s}\n", .{ ep.method, ep.url });
+        defer gpa.free(line);
+        try writeOut(io, stdout, line);
+    }
+    if (manifest.auth_indicators.len > 0) {
+        try writeOut(io, stdout, "Auth indicators:\n");
+        for (manifest.auth_indicators) |ind| {
+            const line = try std.fmt.allocPrint(gpa, "  {s}\n", .{ind});
+            defer gpa.free(line);
+            try writeOut(io, stdout, line);
+        }
+    }
+    if (manifest.framework) |fw| {
+        const line = try std.fmt.allocPrint(gpa, "Framework: {s}\n", .{fw});
+        defer gpa.free(line);
+        try writeOut(io, stdout, line);
+    }
+    if (manifest.endpoints.len == 0) {
+        try writeOut(io, stdout, "No endpoints found. The page may need interaction; try --sandbox or a browser-enabled command.\n");
+    }
 }
 
 fn logVerbose(io: std.Io, comptime fmt: []const u8, args: anytype) void {
@@ -243,42 +399,39 @@ fn executeSiteCommand(io: std.Io, gpa: std.mem.Allocator, args: CliArgs, environ
 
     if (verbose) logVerbose(io, "site={s} command={s}", .{ site, command });
 
-    // Try loading adapter in priority order: user overrides → builtins
-    // 1. ~/.autocli/adapters/{site}/{command}.yaml
-    // 2. ~/.autocli/adapters/{site}_{command}.yaml
-    // 3. adapters/{site}/{command}.yaml
-    const home = core.env.homeDir(environ_map) orelse ".";
-    const nested_name = try std.fmt.allocPrint(gpa, "{s}.yaml", .{command});
-    defer gpa.free(nested_name);
-    const flat_name = try std.fmt.allocPrint(gpa, "{s}_{s}.yaml", .{ site, command });
-    defer gpa.free(flat_name);
-    const user_path1 = try std.fs.path.join(gpa, &.{ home, ".autocli", "adapters", site, nested_name });
-    defer gpa.free(user_path1);
-    const user_path2 = try std.fs.path.join(gpa, &.{ home, ".autocli", "adapters", flat_name });
-    defer gpa.free(user_path2);
-    const builtin_path = try std.fmt.allocPrint(gpa, "adapters/{s}/{s}.yaml", .{ site, command });
-    defer gpa.free(builtin_path);
-
-    var adapter_content: ?[]u8 = tryLoadFile(io, gpa, user_path1);
-    if (adapter_content == null) adapter_content = tryLoadFile(io, gpa, user_path2);
-    if (adapter_content == null) adapter_content = tryLoadFile(io, gpa, builtin_path);
-
-    // Every built-in adapter is also compiled into the binary, so a command
-    // works from any working directory even without the repository checkout.
-    if (adapter_content == null) {
-        if (discovery.findBuiltinAdapter(site, command)) |embedded| {
-            if (verbose) logVerbose(io, "adapter from embedded builtin", .{});
-            adapter_content = try gpa.dupe(u8, embedded);
-        }
+    var want_json_output = false;
+    for (args.positionals.items) |positional| {
+        if (std.mem.eql(u8, positional, "--json")) want_json_output = true;
     }
 
-    const loaded = adapter_content orelse {
+    // --dry-run (or --plan) prints the rendered pipeline instead of running it.
+    // A bare flag stays among the positionals, so it is taken out before they
+    // are bound to the adapter's arguments.
+    var dry_run = false;
+    var positional_values = std.ArrayList([]const u8).empty;
+    defer positional_values.deinit(gpa);
+    for (args.positionals.items) |positional| {
+        if (std.mem.eql(u8, positional, "--dry-run") or std.mem.eql(u8, positional, "--plan")) {
+            dry_run = true;
+            continue;
+        }
+        try positional_values.append(gpa, positional);
+    }
+
+    // One resolution order for the runner and for `describe`: a user adapter
+    // (nested, then flat), the repository checkout, then the copy embedded in
+    // the binary. See src/discovery/resolve.zig.
+    const resolved = (discovery.loadAdapter(gpa, io, environ_map, site, command) catch |err| {
+        try printError(io, gpa, err, "failed to read adapter");
+        return;
+    }) orelse {
         try printError(io, gpa, CliError.AdapterLoad, "adapter not found");
         return;
     };
-    defer gpa.free(loaded);
+    defer resolved.deinit(gpa);
+    const loaded = resolved.content;
 
-    if (verbose) logVerbose(io, "adapter loaded ({d} bytes)", .{loaded.len});
+    if (verbose) logVerbose(io, "adapter loaded from {s} ({d} bytes)", .{ @tagName(resolved.source), loaded.len });
 
     // Parse adapter
     const cmd = discovery.parseYamlAdapter(gpa, loaded) catch |err| {
@@ -297,8 +450,8 @@ fn executeSiteCommand(io: std.Io, gpa: std.mem.Allocator, args: CliArgs, environ
     var positional_index: usize = 0;
     for (cmd.args) |arg_def| {
         if (!arg_def.positional) continue;
-        if (positional_index >= args.positionals.items.len) break;
-        try pipeline_args.put(arg_def.name, json.Value{ .string = args.positionals.items[positional_index] });
+        if (positional_index >= positional_values.items.len) break;
+        try pipeline_args.put(arg_def.name, json.Value{ .string = positional_values.items[positional_index] });
         positional_index += 1;
     }
 
@@ -374,6 +527,12 @@ fn executeSiteCommand(io: std.Io, gpa: std.mem.Allocator, args: CliArgs, environ
                 },
             }
         }
+    }
+
+    if (dry_run) {
+        const planned_pipeline = cmd.pipeline orelse &[_]json.Value{};
+        try printPlan(io, gpa, cmd, planned_pipeline, pipeline_args, want_json_output);
+        return;
     }
 
     // Create step registry
@@ -470,8 +629,20 @@ fn executeSiteCommand(io: std.Io, gpa: std.mem.Allocator, args: CliArgs, environ
             getCommandTimeoutMs(environ_map);
         var metrics = ExecutionMetrics.init(gpa);
         defer metrics.deinit();
-        const result = executePipeline(gpa, io, maybe_page, pipeline, pipeline_args, &registry, .{ .timeout_ms = timeout_ms, .step_mode = args.step }, &metrics) catch |err| {
-            try printError(io, gpa, err, "pipeline execution failed");
+        var failed_step: pipeline_mod.FailedStep = .{};
+        const result = executePipeline(gpa, io, maybe_page, pipeline, pipeline_args, &registry, .{
+            .timeout_ms = timeout_ms,
+            .step_mode = args.step,
+            .failed_step = &failed_step,
+        }, &metrics) catch |err| {
+            // Name the step that failed: the error code alone does not say
+            // where the pipeline stopped.
+            const message = if (failed_step.name.len > 0)
+                try std.fmt.allocPrint(gpa, "pipeline failed at step {d} ({s})", .{ failed_step.index + 1, failed_step.name })
+            else
+                try gpa.dupe(u8, "pipeline execution failed");
+            defer gpa.free(message);
+            try printError(io, gpa, err, message);
             return;
         };
         defer freeJsonValue(gpa, result);
@@ -480,18 +651,68 @@ fn executeSiteCommand(io: std.Io, gpa: std.mem.Allocator, args: CliArgs, environ
             metrics.printSummary(io);
         }
 
+        // --fields keeps only the named fields, in the order they were asked
+        // for: a narrow row costs less in a transcript that is sent again on
+        // every later turn.
+        const fields_mod = @import("output/fields.zig");
+        var projected: ?json.Value = null;
+        defer if (projected) |value| fields_mod.freeValue(gpa, value);
+        // The names outlive the block: the renderers read them as the column
+        // list, so they must live until the output has been written.
+        var field_names: ?[][]const u8 = null;
+        defer if (field_names) |names| fields_mod.freeFields(gpa, names);
+        var render_data = result;
+        var render_columns: ?[]const []const u8 = cmd.columns;
+
+        if (args.fields) |spec| {
+            const names = fields_mod.splitFields(gpa, spec) catch |err| {
+                try printError(io, gpa, err, "cannot read --fields");
+                return;
+            };
+            field_names = names;
+
+            if (names.len == 0) {
+                try printError(io, gpa, CliError.Argument, "--fields names no field");
+                return;
+            }
+
+            const narrow = fields_mod.projectFields(gpa, result, names) catch |err| {
+                try printError(io, gpa, err, "cannot apply --fields");
+                return;
+            };
+
+            // A name no row carries is almost always a typo; say so and name a
+            // field the rows do have.
+            if (narrow.rows > 0 and narrow.matched_rows == 0) {
+                fields_mod.freeValue(gpa, narrow.value);
+                const hint = fields_mod.firstRowKey(result) orelse "none";
+                const message = try std.fmt.allocPrint(
+                    gpa,
+                    "no row has any of the fields in --fields (rows carry: {s}, ...)",
+                    .{hint},
+                );
+                defer gpa.free(message);
+                try printError(io, gpa, CliError.Argument, message);
+                return;
+            }
+
+            projected = narrow.value;
+            render_data = narrow.value;
+            render_columns = names;
+        }
+
         // Render output
         const format = OutputFormat.fromString(args.format);
         const render_opts = RenderOptions{
             .format = format orelse .table,
-            .columns = cmd.columns,
+            .columns = render_columns,
             .title = null,
             .elapsed_ms = null,
             .source = null,
             .footer_extra = null,
         };
 
-        const output = render(gpa, result, render_opts) catch |err| {
+        const output = render(gpa, render_data, render_opts) catch |err| {
             try printError(io, gpa, err, "rendering failed");
             return;
         };
@@ -512,10 +733,10 @@ fn executeSiteCommand(io: std.Io, gpa: std.mem.Allocator, args: CliArgs, environ
             defer file.close(io);
             try file.writeStreamingAll(io, output);
         } else {
-            try stdout.writeStreamingAll(io, output);
+            try writeOut(io, stdout, output);
         }
     } else {
-        try stdout.writeStreamingAll(io, "No pipeline defined for this command.\n");
+        try writeOut(io, stdout, "No pipeline defined for this command.\n");
     }
 }
 
@@ -527,9 +748,10 @@ fn tryLoadFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8) ?[]u8 {
 
 fn printVersion(io: std.Io) !void {
     const stdout = std.Io.File.stdout();
-    // Report the compiler version actually used for this build instead of a
-    // hardcoded string, so the banner never drifts from the toolchain.
-    try stdout.writeStreamingAll(io, "autocli 0.1.0 (zig " ++ builtin.zig_version_string ++ ")\n");
+    // `version` comes from build.zig (the -Dversion option, defaulting to the
+    // value in build.zig.zon); the compiler version is reported alongside it
+    // so the banner never drifts from either source.
+    try writeOut(io, stdout, "autocli " ++ version_string ++ " (zig " ++ builtin.zig_version_string ++ ")\n");
 }
 
 fn printUsage(io: std.Io, environ_map: *const std.process.Environ.Map) !void {
@@ -545,6 +767,7 @@ fn printUsage(io: std.Io, environ_map: *const std.process.Environ.Map) !void {
         \\内置命令:
         \\  list        列出站点和命令
         \\  doctor      运行诊断
+        \\  explore     探测站点并报告可用的接口
         \\  completion  生成 shell 补全
         \\  help        显示帮助
         \\
@@ -558,6 +781,7 @@ fn printUsage(io: std.Io, environ_map: *const std.process.Environ.Map) !void {
         \\示例:
         \\  autocli list
         \\  autocli doctor
+        \\  autocli explore https://example.com
         \\  autocli hackernews top --limit 10
         \\  autocli hackernews top --format json
         \\
@@ -571,6 +795,7 @@ fn printUsage(io: std.Io, environ_map: *const std.process.Environ.Map) !void {
         \\組み込み:
         \\  list        サイトとコマンドを表示
         \\  doctor      診断を実行
+        \\  explore     サイトを探索して利用可能な端点を報告
         \\  completion  シェル補完を生成
         \\  help        ヘルプを表示
         \\
@@ -597,6 +822,7 @@ fn printUsage(io: std.Io, environ_map: *const std.process.Environ.Map) !void {
         \\Builtins:
         \\  list        List available sites and commands
         \\  doctor      Run diagnostics
+        \\  explore     Probe a site and report usable endpoints
         \\  completion  Generate shell completions
         \\  help        Show this help message
         \\
@@ -610,6 +836,7 @@ fn printUsage(io: std.Io, environ_map: *const std.process.Environ.Map) !void {
         \\Examples:
         \\  autocli list
         \\  autocli doctor
+        \\  autocli explore https://example.com
         \\  autocli hackernews top --limit 10
         \\  autocli hackernews top --format json
         \\
@@ -623,13 +850,46 @@ const ANSI_BOLD = "\x1b[1m";
 const ANSI_RESET = "\x1b[0m";
 
 /// Print a rich error message with icon, error code, and ANSI colors
+/// When set, failures are reported as one JSON object instead of a decorated
+/// line, so a program can read the code without parsing prose. Set from the
+/// raw command line, so it holds for every subcommand.
+var error_as_json: bool = false;
+
+/// The exit status for a failure: 1. Callers that already chose another status
+/// (2 for a usage error) keep it.
+pub const error_exit_code: u8 = 1;
+
+/// Non-zero once a failure has been reported. `main` turns it into the process
+/// exit status from a `defer`, so every other `defer` (browser shutdown, file
+/// cleanup) still runs first; a reported failure must not look like success to
+/// a script.
+var pending_exit_code: u8 = 0;
+
 fn printError(io: std.Io, gpa: std.mem.Allocator, err: anyerror, message: []const u8) !void {
     const stderr = std.Io.File.stderr();
     const err_name = @errorName(err);
+    pending_exit_code = error_exit_code;
 
     const cli_err = castToCliError(err);
     const icon = if (cli_err) |ce| errorIcon(ce) else "❌";
     const code = if (cli_err) |ce| errorCode(ce) else "UNKNOWN";
+
+    if (error_as_json) {
+        var aw = std.Io.Writer.Allocating.init(gpa);
+        defer aw.deinit();
+        const w = &aw.writer;
+        try w.writeAll("{\"error\":{\"code\":");
+        try writeJsonEscape(w, code);
+        try w.writeAll(",\"name\":");
+        try writeJsonEscape(w, err_name);
+        try w.writeAll(",\"message\":");
+        try writeJsonEscape(w, message);
+        try w.writeAll(",\"exit\":");
+        try w.print("{d}", .{error_exit_code});
+        try w.writeAll("}}\n");
+        try stderr.writeStreamingAll(io, aw.written());
+        return;
+    }
 
     const formatted = try std.fmt.allocPrint(
         gpa,
@@ -690,4 +950,90 @@ fn coerceArgValue(arg_type: core.ArgType, text: []const u8) CoercedArg {
             break :blk .invalid;
         },
     };
+}
+/// Print the rendered pipeline: what each step would send or compute, without
+/// running anything. `--json` prints the same plan as one object.
+fn printPlan(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    cmd: core.CliCommand,
+    pipeline: []const json.Value,
+    pipeline_args: std.StringHashMap(json.Value),
+    as_json: bool,
+) !void {
+    const planned = pipeline_mod.plan(gpa, pipeline, pipeline_args) catch |err| {
+        try printError(io, gpa, err, "cannot render the pipeline");
+        return;
+    };
+    defer pipeline_mod.freePlan(gpa, planned);
+
+    var aw = std.Io.Writer.Allocating.init(gpa);
+    defer aw.deinit();
+    const w = &aw.writer;
+
+    if (as_json) {
+        try w.writeAll("{\"site\":");
+        try writePlanJsonString(w, cmd.site);
+        try w.writeAll(",\"command\":");
+        try writePlanJsonString(w, cmd.name);
+        try w.writeAll(",\"steps\":[");
+        for (planned, 0..) |step, i| {
+            if (i > 0) try w.writeAll(",");
+            try w.print("{{\"index\":{d},\"name\":", .{step.index});
+            try writePlanJsonString(w, step.name);
+            try w.print(",\"per_item\":{},\"params\":", .{step.per_item});
+            try std.json.Stringify.value(step.params, .{ .whitespace = .minified }, w);
+            try w.writeAll("}");
+        }
+        try w.writeAll("]}\n");
+    } else {
+        try w.print("plan for {s} {s} ({d} steps)\n", .{ cmd.site, cmd.name, planned.len });
+        for (planned) |step| {
+            try w.print("{d}. {s}", .{ step.index, step.name });
+            if (step.per_item) try w.writeAll("  (once per item of the previous step)");
+            try w.writeAll("\n   ");
+            try std.json.Stringify.value(step.params, .{ .whitespace = .minified }, w);
+            try w.writeAll("\n");
+        }
+        try w.writeAll("no request was sent\n");
+    }
+
+    try std.Io.File.stdout().writeStreamingAll(io, aw.written());
+}
+
+fn writePlanJsonString(w: *std.Io.Writer, text: []const u8) !void {
+    try w.writeAll("\"");
+    for (text) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => try w.writeByte(c),
+        }
+    }
+    try w.writeAll("\"");
+}
+
+/// A JSON string literal for text that may hold quotes or control bytes.
+fn writeJsonEscape(w: *std.Io.Writer, text: []const u8) !void {
+    try w.writeAll("\"");
+    for (text) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => {
+                if (c < 0x20) {
+                    try w.print("\\u{x:0>4}", .{c});
+                } else {
+                    try w.writeByte(c);
+                }
+            },
+        }
+    }
+    try w.writeAll("\"");
 }

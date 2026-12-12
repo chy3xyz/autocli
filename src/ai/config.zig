@@ -170,9 +170,19 @@ pub fn apiBase(environ_map: *const std.process.Environ.Map) []const u8 {
     return DEFAULT_API_BASE;
 }
 
-/// Build User-Agent string: autocli/{version} ({os}; {arch}; {lang})
+/// Build User-Agent string: autocli/{version} (zig {compiler})
+/// Cached in a static buffer: the string is process-lifetime and callers
+/// must not free it.
+var ua_buf: [128]u8 = undefined;
+var ua_cached: ?[]const u8 = null;
+
 pub fn userAgent() []const u8 {
-    return "autocli/0.1.0 (unknown; unknown; en)";
+    if (ua_cached) |s| return s;
+    const version = @import("version").version_string;
+    const zig = @import("builtin").zig_version_string;
+    const s = std.fmt.bufPrint(&ua_buf, "autocli/{s} (zig {s})", .{ version, zig }) catch return "autocli/0.0.0";
+    ua_cached = s;
+    return s;
 }
 
 /// Get search URL for a pattern

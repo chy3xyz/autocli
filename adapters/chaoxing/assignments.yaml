@@ -6,7 +6,7 @@ description: "学习通作业列表"
 domain: mooc2-ans.chaoxing.com
 strategy: cookie
 browser: true
-timeoutSeconds: 90
+timeout_seconds: 90
 
 args:
   course:

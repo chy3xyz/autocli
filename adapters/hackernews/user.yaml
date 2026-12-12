@@ -22,5 +22,6 @@ pipeline:
       username: ${{ item.id }}
       karma: ${{ item.karma }}
       about: ${{ item.about }}
+      created: ${{ item.created }}
 
 columns: [username, karma, created, about]

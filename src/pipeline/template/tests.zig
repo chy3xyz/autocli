@@ -368,3 +368,78 @@ fn freeJsonValue(allocator: std.mem.Allocator, val: json.Value) void {
         else => {},
     }
 }
+
+test "template parenthesised ternary is a whole expression" {
+    const gpa = std.testing.allocator;
+    var args = std.StringHashMap(json.Value).init(gpa);
+    defer args.deinit();
+    try args.put("limit", .{ .integer = 5 });
+    const ctx = makeCtx(gpa, args, .null);
+
+    // Without the fix the group kept only the condition, so this became 5.
+    const summed = try template.renderTemplateStr("${{ (args.limit ? args.limit : 20) + 10 }}", ctx, gpa);
+    defer freeJsonValue(gpa, summed);
+    try expectJsonEqual(.{ .integer = 15 }, summed);
+
+    const fallback = try template.renderTemplateStr("${{ (missing ? missing : 20) + 10 }}", ctx, gpa);
+    defer freeJsonValue(gpa, fallback);
+    try expectJsonEqual(.{ .integer = 30 }, fallback);
+}
+
+test "template function argument may be a parenthesised ternary" {
+    const gpa = std.testing.allocator;
+    var args = std.StringHashMap(json.Value).init(gpa);
+    defer args.deinit();
+    try args.put("limit", .{ .integer = 5 });
+    const ctx = makeCtx(gpa, args, .null);
+
+    // The adapter form: Math.min((args.limit ? args.limit : 20) + 10, 50).
+    const small = try template.renderTemplateStr("${{ Math.min((args.limit ? args.limit : 20) + 10, 50) }}", ctx, gpa);
+    defer freeJsonValue(gpa, small);
+    try expectJsonEqual(.{ .integer = 15 }, small);
+
+    // The cap still applies above 50.
+    try args.put("limit", .{ .integer = 80 });
+    const capped = try template.renderTemplateStr("${{ Math.min((args.limit ? args.limit : 20) + 10, 50) }}", ctx, gpa);
+    defer freeJsonValue(gpa, capped);
+    try expectJsonEqual(.{ .integer = 50 }, capped);
+}
+
+test "template function argument may be a bare ternary" {
+    const gpa = std.testing.allocator;
+    var args = std.StringHashMap(json.Value).init(gpa);
+    defer args.deinit();
+    try args.put("flag", .{ .bool = false });
+    const ctx = makeCtx(gpa, args, .null);
+
+    const result = try template.renderTemplateStr("${{ Math.min(args.flag ? 3 : 7, 5) }}", ctx, gpa);
+    defer freeJsonValue(gpa, result);
+    try expectJsonEqual(.{ .integer = 5 }, result);
+}
+
+test "template ternary around a function call keeps its own colon" {
+    const gpa = std.testing.allocator;
+    const args = std.StringHashMap(json.Value).init(gpa);
+    const ctx = template.TemplateContext{ .args = args, .data = .null, .item = .{ .string = "" }, .index = 0 };
+
+    // The colon inside the call must not end the outer true branch.
+    const inside = try template.renderTemplateStr("${{ item == '' ? Math.min(1, 2) : 'other' }}", ctx, gpa);
+    defer freeJsonValue(gpa, inside);
+    try expectJsonEqual(.{ .integer = 1 }, inside);
+
+    // The existing filter-colon rule still holds outside brackets.
+    const outside = try template.renderTemplateStr("${{ item == '' ? item | default: 'x' : 'none' }}", ctx, gpa);
+    defer freeJsonValue(gpa, outside);
+    try expectJsonEqual(.{ .string = "" }, outside);
+}
+
+test "template unterminated call does not spin" {
+    const gpa = std.testing.allocator;
+    const args = std.StringHashMap(json.Value).init(gpa);
+    const ctx = makeCtx(gpa, args, .null);
+
+    // The argument list ends at end of input; this must return, not hang.
+    const result = try template.renderTemplateStr("${{ Math.min(1, 2 }}", ctx, gpa);
+    defer freeJsonValue(gpa, result);
+    try expectJsonEqual(.{ .integer = 1 }, result);
+}
